@@ -26,6 +26,10 @@ const types = @import("types.zig");
 const Allocator = std.mem.Allocator;
 const Id = types.ContractInstanceId;
 
+/// The four functions called natively, for a native program that merges a
+/// contract's states as the node does (`Native(Impl)`). Not in any Wasm module.
+pub const native = @import("contractnative.zig");
+
 /// Handed to every contract function.
 pub const Contract = struct {
     /// Allocator for this call; freed by the node when the call ends.

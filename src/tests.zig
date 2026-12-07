@@ -744,3 +744,171 @@ test "client: registering a delegate sends its code and key; Ok counts" {
     const request = le32(0) ++ le32(1) ++ le32(0) ++ le32(0) ++ vec(params) ++ vec(wasm) ++ k.code_hash ++ k.key ++ k.code_hash ++ @as([56]u8, @splat(0));
     try testing.expectEqualSlices(u8, &([_]u8{ 0x82, 0x80 | 126, 0, request.len, 0, 0, 0, 0 } ++ request), n.out.written());
 }
+
+// ---- subscriptions, app grants, the delegate backoff ----
+
+/// Ok(ContractResponse::UpdateNotification { key, update: UpdateData }).
+fn notificationOf(comptime key_id: [32]u8, comptime update: anytype) [8 + 4 + 64 + update.len]u8 {
+    return ok_contract ++ le32(2) ++ key_id ++ code_hash ++ update;
+}
+/// Ok(ContractResponse::SubscribeResponse { key, subscribed }).
+fn subscribeResponse(comptime key_id: [32]u8, comptime subscribed: bool) [8 + 4 + 64 + 1]u8 {
+    return ok_contract ++ le32(4) ++ key_id ++ code_hash ++ [_]u8{@intFromBool(subscribed)};
+}
+
+test "client: Subscribe request bytes, with a summary and without" {
+    var n: FakeNode = .init();
+    defer n.deinit();
+    try n.send(&subscribeResponse(other_id, true), 1000); // another contract's answer: skipped
+    try n.send(&subscribeResponse(id, true), 1000);
+    try n.send(&subscribeResponse(id, false), 1000);
+    var c = n.client();
+    defer c.close();
+    try testing.expect(try c.subscribe(testing.allocator, id, "sum"));
+    try testing.expect(!try c.subscribe(testing.allocator, id, null));
+    // ContractOp(Subscribe { key: ContractInstanceId, summary: Some(StateSummary) }), then summary: None
+    const with = le32(1) ++ le32(3) ++ id ++ [_]u8{1} ++ vec("sum");
+    const without = le32(1) ++ le32(3) ++ id ++ [_]u8{0};
+    const written = n.out.written();
+    try testing.expectEqualSlices(u8, &([_]u8{ 0x82, 0x80 | with.len, 0, 0, 0, 0 } ++ with), written[0 .. 6 + with.len]);
+    try testing.expectEqualSlices(u8, &([_]u8{ 0x82, 0x80 | without.len, 0, 0, 0, 0 } ++ without), written[6 + with.len ..][0 .. 6 + without.len]);
+}
+
+test "client: pushes are kept while another request waits, all six UpdateData kinds" {
+    const rel: [32]u8 = @splat(0x77);
+    var n: FakeNode = .init();
+    defer n.deinit();
+    try n.send(&notificationOf(id, le32(0) ++ vec("whole")), 1000); // State
+    try n.send(&notificationOf(id, le32(1) ++ vec("d")), 1000); // Delta
+    try n.send(&subscribeResponse(id, true), 1000);
+    try n.send(&notificationOf(other_id, le32(2) ++ vec("s") ++ vec("dd")), 1000); // StateAndDelta
+    try n.send(&getResponse(id, "st"), 1000);
+    try n.send(&notificationOf(id, le32(3) ++ rel ++ vec("rs")), 1000); // RelatedState
+    try n.send(&notificationOf(id, le32(4) ++ rel ++ vec("rd")), 1000); // RelatedDelta
+    try n.send(&notificationOf(id, le32(5) ++ rel ++ vec("rss") ++ vec("rdd")), 1000); // RelatedStateAndDelta
+    var c = n.client();
+    defer c.close();
+    try testing.expect(try c.subscribe(testing.allocator, id, null));
+    const st = (try c.get(testing.allocator, id)).?;
+    defer testing.allocator.free(st);
+    try testing.expectEqualStrings("st", st);
+    try testing.expectEqual(@as(usize, 3), c.notifications.items.len);
+
+    const a = (try c.nextNotification(null)).?;
+    defer a.deinit(testing.allocator);
+    try testing.expectEqualSlices(u8, &id, &a.key.id);
+    try testing.expectEqualSlices(u8, &code_hash, &a.key.code_hash);
+    try testing.expectEqualStrings("whole", a.update.state);
+    const b = (try c.nextNotification(null)).?;
+    defer b.deinit(testing.allocator);
+    try testing.expectEqualStrings("d", b.update.delta);
+    const sd = (try c.nextNotification(null)).?;
+    defer sd.deinit(testing.allocator);
+    try testing.expectEqualSlices(u8, &other_id, &sd.key.id);
+    try testing.expectEqualStrings("s", sd.update.state_and_delta.state);
+    try testing.expectEqualStrings("dd", sd.update.state_and_delta.delta);
+    // the rest arrive after: read from the connection
+    const r1 = (try c.nextNotification(null)).?;
+    defer r1.deinit(testing.allocator);
+    try testing.expectEqualSlices(u8, &rel, &r1.update.related_state.related_to);
+    try testing.expectEqualStrings("rs", r1.update.related_state.state);
+    const r2 = (try c.nextNotification(null)).?;
+    defer r2.deinit(testing.allocator);
+    try testing.expectEqualStrings("rd", r2.update.related_delta.delta);
+    const r3 = (try c.nextNotification(null)).?;
+    defer r3.deinit(testing.allocator);
+    try testing.expectEqualStrings("rss", r3.update.related_state_and_delta.state);
+    try testing.expectEqualStrings("rdd", r3.update.related_state_and_delta.delta);
+    try testing.expectError(error.ConnectionClosed, c.nextNotification(null)); // no more input
+}
+
+test "client: an unknown UpdateData kind is a bad response; a refused Subscribe says why" {
+    var n: FakeNode = .init();
+    defer n.deinit();
+    try n.send(&notificationOf(id, le32(6)), 1000);
+    var c = n.client();
+    defer c.close();
+    try testing.expectError(error.BadResponse, c.nextNotification(null));
+
+    var m: FakeNode = .init();
+    defer m.deinit();
+    try m.send(&(contract_error ++ le32(3) ++ other_id ++ code_hash ++ vec("not ours")), 1000); // another contract's refusal
+    try m.send(&(contract_error ++ le32(3) ++ id ++ code_hash ++ vec("PUT the contract or GET the contract first")), 1000);
+    var d = m.client();
+    defer d.close();
+    try testing.expectError(error.NodeError, d.subscribe(testing.allocator, id, null));
+    try testing.expect(std.mem.endsWith(u8, d.lastError(), "GET the contract first"));
+    try testing.expect(d.lastErrorNotCached());
+
+    // freenet 0.2.173: a keyless OperationError (seen on a real node)
+    var o: FakeNode = .init();
+    defer o.deinit();
+    try o.send(&(le32(1) ++ le32(9) ++ vec("Node error: Cannot subscribe to contract X: contract WASM/parameters not cached locally. PUT the contract or GET the contract before subscribing.")), 1000);
+    var e = o.client();
+    defer e.close();
+    try testing.expectError(error.NodeError, e.subscribe(testing.allocator, id, null));
+    try testing.expect(e.lastErrorNotCached());
+}
+
+test "client: the node's delegate backoff is DelegateRateLimited, with the wait" {
+    var n: FakeNode = .init();
+    defer n.deinit();
+    const backoff = "delegate HUhpFirNqHoHQfeNbfqZYeQyt4totwh5YFLGZm3WsjRe is rate limited after repeated failures; retry in 113 ms";
+    // Err(RequestError(DelegateError(ExecutionError(cause)))), as freenet 0.2.173 sends it
+    try n.send(&(le32(1) ++ le32(8) ++ le32(1) ++ le32(1) ++ vec(backoff)), 1000);
+    try n.send(&(le32(1) ++ le32(8) ++ le32(1) ++ le32(1) ++ vec("delegate x is rate limited after repeated failures; retry in soon")), 1000);
+    try n.send(&(le32(1) ++ le32(8) ++ le32(1) ++ le32(1) ++ vec(backoff)), 1000);
+    try n.send(&(ok_delegate ++ le64(1) ++ appMsg("ok")), 1000);
+    var c = n.client();
+    defer c.close();
+    try testing.expectError(error.DelegateRateLimited, c.sendToDelegate(testing.allocator, dkey, "", "status"));
+    try testing.expectEqual(@as(i96, 113 * std.time.ns_per_ms), c.retryAfter().?.nanoseconds);
+    try testing.expect(c.lastErrorTransient());
+    // a delegate's own text that only looks like it is its failure
+    try testing.expectError(error.NodeError, c.sendToDelegate(testing.allocator, dkey, "", "status"));
+    try testing.expect(c.retryAfter() == null);
+    try testing.expectError(error.DelegateRateLimited, c.registerDelegate(testing.allocator, "\x00asm", ""));
+    const reply = try c.sendToDelegate(testing.allocator, dkey, "", "status");
+    defer reply.deinit(testing.allocator);
+    try testing.expectEqualStrings("ok", reply.payloads[0]);
+}
+
+/// A close frame from the node (unmasked) with a code and a reason.
+fn closeFrame(comptime code: u16, comptime reason: []const u8) [4 + reason.len]u8 {
+    return [_]u8{ 0x88, 2 + reason.len } ++ [_]u8{ code >> 8, code & 0xff } ++ reason[0..reason.len].*;
+}
+/// Err(ClientError { kind: Unhandled { cause } }).
+fn unhandled(comptime cause: []const u8) [8 + 8 + cause.len]u8 {
+    return le32(1) ++ le32(6) ++ vec(cause);
+}
+
+test "client: a token connection's auth close is the grant error, its message no answer" {
+    const cases = .{
+        .{ 4401, "AUTH_TOKEN_INVALID", error.GrantInvalid },
+        .{ 4403, "AUTH_TOKEN_NOT_USABLE_HERE", error.GrantNotUsableHere },
+        .{ 4503, "AUTH_TOKEN_UNAVAILABLE", error.GrantUnavailable },
+    };
+    inline for (cases) |case| {
+        var n: FakeNode = .init();
+        defer n.deinit();
+        try n.send(&unhandled(case[1] ++ ": explained"), 1000);
+        try n.input.writer.writeAll(&closeFrame(case[0], case[1]));
+        var c = n.client();
+        defer c.close();
+        c.granted = true;
+        try testing.expectError(case[2], c.sendToDelegate(testing.allocator, dkey, "", "key"));
+        try testing.expectEqual(@as(?u16, case[0]), c.closeCode());
+        try testing.expectEqualStrings(case[1], c.closeReason());
+        try testing.expectEqualStrings("Unhandled: " ++ case[1] ++ ": explained", c.lastError());
+    }
+    // without a token, the same bytes are an error that answers, and a plain close
+    var n: FakeNode = .init();
+    defer n.deinit();
+    try n.send(&unhandled("AUTH_TOKEN_INVALID: explained"), 1000);
+    try n.input.writer.writeAll(&closeFrame(4401, "AUTH_TOKEN_INVALID"));
+    var c = n.client();
+    defer c.close();
+    try testing.expectError(error.NodeError, c.sendToDelegate(testing.allocator, dkey, "", "key"));
+    try testing.expectError(error.ConnectionClosed, c.sendToDelegate(testing.allocator, dkey, "", "key"));
+    try testing.expectEqual(@as(?u16, 4401), c.closeCode());
+}

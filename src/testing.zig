@@ -237,19 +237,10 @@ fn decodeResult(bytes: []const u8) !Result {
 
 // ---- contracts ---------------------------------------------------------------
 
-/// A `ContractError` as the node would receive it.
-pub const ContractError = union(enum) {
-    deser: []const u8,
-    invalid_update,
-    invalid_update_with_info: []const u8,
-    invalid_state,
-    invalid_delta,
-    other: []const u8,
-};
+/// A `ContractError` as the node would receive it (the same type as `contract.native`'s).
+pub const ContractError = contract.native.ContractError;
 
-pub fn Outcome(comptime T: type) type {
-    return union(enum) { ok: T, err: ContractError };
-}
+pub const Outcome = contract.native.Outcome;
 
 pub fn validate(comptime Impl: type, parameters: []const u8, state: []const u8, related: contract.RelatedContracts) !Outcome(contract.ValidateResult) {
     var w: bincode.Writer = .init(gpa);
@@ -310,41 +301,7 @@ fn decodeError(r: *bincode.Reader) !ContractError {
     };
 }
 
-/// `Vec<UpdateData>`
-fn encodeUpdates(w: *bincode.Writer, updates: []const contract.Update) !void {
-    try w.int(u64, updates.len);
-    for (updates) |u| switch (u) {
-        .state => |s| {
-            try w.tag(0);
-            try w.bytes(s);
-        },
-        .delta => |d| {
-            try w.tag(1);
-            try w.bytes(d);
-        },
-        .state_and_delta => |x| {
-            try w.tag(2);
-            try w.bytes(x.state);
-            try w.bytes(x.delta);
-        },
-        .related_state => |x| {
-            try w.tag(3);
-            try w.raw(&x.related_to);
-            try w.bytes(x.state);
-        },
-        .related_delta => |x| {
-            try w.tag(4);
-            try w.raw(&x.related_to);
-            try w.bytes(x.delta);
-        },
-        .related_state_and_delta => |x| {
-            try w.tag(5);
-            try w.raw(&x.related_to);
-            try w.bytes(x.state);
-            try w.bytes(x.delta);
-        },
-    };
-}
+const encodeUpdates = contract.native.encodeUpdates;
 
 // ---- raw access (for wire-format tests) --------------------------------------
 

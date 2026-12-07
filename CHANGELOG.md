@@ -4,6 +4,75 @@ What changed, and what breaks. Newest first.
 
 ## Unreleased
 
+- **hub: a long-running native program's connections to its node**.
+  `hub.Hub` keeps connections by role: **D** (`registerDelegate`,
+  `send`, the app's `get`/`put`/`update`; one in flight in order; any
+  timeout closes D, a request in flight when D is lost is never sent again,
+  a new D registers the delegates again first; `closeWindow` drops D under a
+  contract request just before the slot's end), **P** (`probe`: gets of
+  contracts that may be missing, several in flight, matched by contract) and
+  **S1..Sk** (`follow`, `hold`, `forget`, `copy`; at most
+  `max_per_subscription_connection` (400) each, a cap refusal from the node
+  marks the S full and moves the follow; up to 8 in flight matched by
+  contract; a timed-out request leaves an orphan whose late answer is
+  dropped; only an error naming nothing closes an S; after a reconnect each
+  follow subscribes again and catches up with a get). One reader thread a
+  connection only appends what it reads; `next(deadline)` does the rest on
+  the app's thread and returns events (`answer`, `changed`, `follow_lost`,
+  `connection`). A failure keeps the delegate's own words apart from the
+  node's wrapping (`cause`, `node_text`) and the node's delegate backoff as
+  `rate_limited` with `retry_after_ms`; the Hub never retries on its own.
+  Recycling an S that holds forgotten subscriptions waits for an
+  Unsubscribe in freenet-core: `Options.recycle` is the seam, `counts` its
+  input. New `follow.Follower` and `follow.Merger.of(Impl)` (a contract's
+  merge and summary, natively). `client`: `beginSplit`, `receiveMessage`,
+  `writeMessage` (one thread reads while another writes; pings answered by
+  the next write), `Request` (a request encoded in place), `Failure.names`
+  and `keyed`, `isAuthRefusal` and `DelegateReply.decode` public. Native
+  only. Breaks nothing.
+
+- **sitereader: a signed site read back, natively.** `sitereader.read(gpa,
+  source, site_id, options)` gets a site's state from anything with
+  `get(gpa, id) !?[]u8` (the Zig client, or an app's own connection) and
+  `parse` unpacks it: the release number, the archive's files by name, and
+  freenet-pack's embedded table from the packed `freenet.js` (each delegate's
+  name, Wasm, key, code hash and parameters, each contract's name, Wasm and
+  code hash, the app's id), every hash and key checked against its Wasm. With
+  `public_key` it checks the signature too; `max_unpacked` (256 MiB) bounds
+  the archive. `zig build test` checks it on a site freenet-pack builds. For a
+  native program that serves a release of its own app's site. Breaks nothing.
+
+- **contract.native: a contract's functions called natively.**
+  `contract.native.Native(Impl)` has `validate`, `update`, `summarize` and
+  `delta`, calling `Impl` directly with the caller's allocator (an arena)
+  and mapping errors as the Wasm entry points do (tested against them for
+  every outcome), so a native program can merge a followed copy as the node
+  does. `testing.ContractError`/`Outcome` are now these types (the same
+  fields). In no Wasm module: every module's code hash is unchanged. Breaks
+  nothing.
+
+- **client: app grants, subscriptions, the delegate backoff, shutdown**.
+  New `freenet.grants` (native): `Node.request`, `poll`,
+  `wait` on the node's `/v1/app-grants/request` endpoints (freenet 0.2.167+),
+  `saveToken`/`loadToken` (0600, written to a temporary file, synced and
+  renamed; a token file others can read is refused), `clientName`, `isToken`.
+  In `client.zig`: `Options.auth_token` (sent as `Authorization: Bearer`; a
+  connection with one acts as the app's page: delegates see `web_app`);
+  `subscribe` and `nextNotification` with pushes queued during other
+  requests; `lastErrorNotCached`; `shutdown` (unblocks a read from another
+  thread, Winsock too); `closeCode`, `closeReason`, `retryAfter`;
+  `decodeMessage`, `Response`, `Notification`, `NotificationView` public;
+  `httpExchange` (a loopback HTTP/1.1 call); `zig build test-cross` compiles
+  the tests for Windows and Linux. docs/internals.md, "The native client".
+  **Breaks:** `client.Error` gains `GrantInvalid`, `GrantNotUsableHere`,
+  `GrantUnavailable`, `DelegateRateLimited` and `InvalidAuthToken` (an
+  exhaustive switch needs arms); `Response` gains `.subscribed` and
+  `.notification`; freenet 0.2.173's backoff refusal ("delegate … is rate
+  limited after repeated failures; retry in N ms") is now
+  `DelegateRateLimited`, not `NodeError`, so code mapping `NodeError` to "the
+  delegate said no" (Hive's `keeperCall` maps it to `.refused`) now passes
+  this one up instead: wait `retryAfter()` and send again.
+
 - **freenet.js: subscriptions a page can keep under the node's cap.** The node
   refuses a connection's 501st subscription (`MAX_SUBSCRIPTIONS_PER_CLIENT`,
   0.2.167) and frees them only when the connection closes; there is no

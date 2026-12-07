@@ -23,9 +23,13 @@ Sources of truth:
 | `src/webapp.zig` | web-app state layout, tar, stored xz, signed-site metadata (CBOR) and verification |
 | `src/webcontainer.zig` | the built-in signed web contract |
 | `src/testing.zig` | the native harness (and the codecs only tests need) |
-| `src/client.zig` | native WebSocket client for the node's API (`get`, `update`, `put`; delegates: `registerDelegate`, `sendToDelegate`, `respondToDelegate`, whose messages a delegate sees with origin `none`, so `requireApp` refuses them), for tools beside the node; an optional per-request timeout (`connectWith(..., .{ .timeout = ... })`; on Windows, where Zig 0.17 can't time socket operations, each read and write runs on a task canceled at the deadline) |
+| `src/client.zig` | native WebSocket client for the node's API (`get`, `update`, `put`, `subscribe` and `nextNotification`; delegates: `registerDelegate`, `sendToDelegate`, `respondToDelegate`, whose messages a delegate sees with origin `none`, so `requireApp` refuses them, unless the connection carries an app grant's token: `Options.auth_token`, then `web_app`), for tools beside the node; the node's grant HTTP endpoints (`httpExchange`, for `grants.zig`); `shutdown` (another thread unblocks a read, Winsock too); an optional per-request timeout (`connectWith(..., .{ .timeout = ... })`; on Windows, where Zig 0.17 can't time socket operations, each read and write runs on a task canceled at the deadline) |
 | `src/tests.zig` | byte-exact wire-format tests |
 | `tools/` | `freenet-pack`, `freenet-check-wasm` |
+| `src/grants.zig` | app grants (freenet 0.2.167+): `Node.request`/`poll`/`wait` on `/v1/app-grants/request`, `saveToken`/`loadToken` (0600, written whole, refused when others can read it) |
+| `src/hub.zig` | the Hub (native, threads): connections by role (D one request in flight, any timeout closes it and the next D re-registers the delegates first; P probes, matched by contract; S1..Sk follows, ≤ `max_per_subscription_connection` each, up to 8 in flight matched by contract, a timed-out one an orphan whose late answer is dropped, only an error naming nothing closes an S); one reader thread a connection that only appends to a list (a mutex held to append), pings answered by the next write (`Client.beginSplit`), everything else in `next(deadline)` on the app's thread; reconnects at once, each second for 2 min, then doubling to 10 s; 75 s of silence closes; 4401/4403 stop every connection; stop = `shutdown`, join, `close` |
+| `src/hub_test.zig` | FakeNode: a node on loopback threads speaking the WebSocket API with scripted delays, silence, caps, pushes, keyless errors and close codes |
+| `src/follow.zig` | `Follower`: a followed contract's copy (get, Subscribe with its summary, deltas merged natively by `Merger.of(Impl)`, whole states replace, a get on a failed merge or a related update, one re-Subscribe a burst) |
 | `js/freenet.js` | browser client |
 | `js/test.html` | browser tests for the client (open the file; fake WebSocket) |
 
@@ -149,7 +153,7 @@ Requests are a `ClientRequest`:
   - `Put`(0){ `ContractContainer::Wasm`(0)(`V1`(0)(WrappedContract { data: { data, code_hash }, params, key: ContractKey })), state, related_contracts (map), subscribe: bool, blocking_subscribe: bool }
   - `Update`(1){ key: ContractKey { instance [32], code [32] }, data: UpdateData }
   - `Get`(2){ key: instance [32], return_contract_code, subscribe, blocking_subscribe }
-  - `Subscribe`(3){ key: instance [32], summary: Option }
+  - `Subscribe`(3){ key: instance [32], summary: Option<StateSummary> } (u8 0/1, then u64 length + bytes)
 
 Responses are a `Result<HostResponse, ClientError>`:
 
@@ -205,6 +209,41 @@ How the client handles responses:
   reconnects, if enabled) and the request waits for the new one.
   Subscriptions on the connection survive a timeout.
 - **Notifications** (`UpdateNotification`) go to subscribers.
+
+The native client (`src/client.zig`) differs where noted:
+
+- **Subscriptions.** `subscribe(id, summary)` sends `Subscribe` and waits for
+  the `SubscribeResponse` naming the contract (another contract's is skipped).
+  A refusal naming no contract goes to it; freenet 0.2.173 refuses a contract
+  whose code it lacks with a keyless `OperationError` ("not cached locally …
+  PUT the contract or GET the contract before subscribing"):
+  `lastErrorNotCached()`, then a `get` and the Subscribe again. Pushes
+  (`UpdateNotification`, all six `UpdateData` kinds) arriving during any other
+  request are queued (at most `max_kept_notifications`, 1024, the oldest
+  dropped and counted in `notifications_dropped`); `nextNotification(timeout)`
+  returns a queued one first, otherwise waits on the socket and returns null
+  when the time passes, leaving the connection up. There is no Unsubscribe
+  (stdlib has none): subscriptions end with the connection.
+- **App grants** (freenet 0.2.167+, `server/client_api/app_grants.rs`).
+  `Options.auth_token` goes on the upgrade as `Authorization: Bearer <token>`.
+  A bad token still gets `101`: the node then sends `Err(Unhandled { cause:
+  "AUTH_TOKEN_INVALID|AUTH_TOKEN_NOT_USABLE_HERE|AUTH_TOKEN_UNAVAILABLE: …" })`
+  and closes with 4401, 4403 or 4503 and the prefix as reason. On a token
+  connection that message is recorded (`lastError`) and the close becomes
+  `GrantInvalid`, `GrantNotUsableHere` or `GrantUnavailable` (`closeCode`,
+  `closeReason`). The node may have closed before the client's first write
+  reached it (the write then fails with `SocketUnconnected`/broken pipe); the
+  client then reads up to 1 s for the close frame, so the grant error, not a
+  socket error, comes back. A connection without a token gets the same bytes
+  as `NodeError` and `ConnectionClosed`.
+- **The delegate backoff** (freenet 0.2.173, `client_events/websocket.rs`
+  ~3031-3065): every delegate error arms a per-connection backoff for that
+  delegate (100 ms, doubling to 30 s, decaying on success), during which the
+  node answers `Err(RequestError(DelegateError(ExecutionError("delegate <key>
+  is rate limited after repeated failures; retry in <N> ms"))))`. The client
+  returns `DelegateRateLimited` for exactly that text, `retryAfter()` gives N,
+  and `lastErrorTransient()` is true: wait it out and send again. Callers that
+  treat a delegate's refusal as an answer must not treat this one so.
 - **Large responses.** Responses over 512 KiB arrive as `StreamChunk`s of the
   serialized response, optionally preceded by a `StreamHeader`; the client
   concatenates the chunks and parses the result. Requests up to 100 MB are

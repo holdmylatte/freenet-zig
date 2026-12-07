@@ -27,15 +27,22 @@ src/abi.zig             buffers, result structs, allocator, export name lists
 src/bincode.zig         bincode 1.x encoder/decoder
 src/delegate.zig        Delegate, Secrets, requireApp, exportDelegate, wire codecs
 src/contract.zig        Contract, Updates, exportContract, error mapping
+src/contractnative.zig  `contract.native`: a contract's four functions called natively (a native program merging states as the node does), errors mapped as the Wasm entry points map them; in no Wasm module
 src/host.zig            node imports (random, log, the clock, context, secrets) + native stand-ins for tests
 src/types.zig           ids, key derivation (BLAKE3), base58
 src/webapp.zig          web-app state layout, tar, stored xz, signed-site metadata (CBOR), verify/sign
 src/webcontainer.zig    the built-in signed web contract used by addWebApp
 src/testing.zig         native harness for apps' tests (+ the codecs only tests need)
 src/client.zig          native WebSocket client (get a state, send a delta), for tools beside a node
+src/sitereader.zig      a signed site read back (native): its files, and freenet-pack's embedded table parsed from the packed freenet.js (delegates, contracts, app id), each code hash and key checked against its Wasm
+src/grants.zig          app grants: a native program acting as a web app (request, poll, the token file)
+src/hub.zig             the Hub: a long-running native program's connections by role (D: delegates and the app's own requests, one in flight, any timeout closes it; P: probes; S1..Sk: follows, ≤400 each, matched by contract, orphans for late answers), reader threads that only append, everything else in `next` on the app's thread; reconnects, liveness, grant close codes, `closeWindow`; recycling S (no Unsubscribe in freenet 0.2.173) is a seam, `Options.recycle`
+src/hub_test.zig        the Hub against FakeNode (a scripted node on loopback threads)
+src/follow.zig          `Follower`: a followed contract's copy merged by the contract's own code (`Merger.of(Impl)`, through `contract.native`), by code hash; repeated pushes are no change
 src/tests.zig           byte-exact wire-format tests
 tools/pack.zig          freenet-pack: page + delegates -> signed, publishable site
 tools/check_wasm.zig    freenet-check-wasm: exports/imports of built Wasm against the ABI
+tools/site_fixture_test.zig  the site reader on a site freenet-pack builds in `zig build test` (fixed key and release)
 js/freenet.js           browser client (WebSocket API, bincode, BLAKE3, base58); no dependencies
 js/test.html            browser tests for the client (open the file; fake WebSocket)
 js/test_contract.zig    the contract test.html's `follow` tests run in the page; `zig build test` writes it to js/test-contract.js (git-ignored) with js/embed_test_contract.zig

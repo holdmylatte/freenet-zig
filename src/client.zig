@@ -22,6 +22,27 @@
 //!     var c = try freenet.client.Client.connectWith(gpa, io, "127.0.0.1", 7509, .{
 //!         .timeout = .fromSeconds(60),
 //!     });
+//!
+//! **App grants** (freenet 0.2.167 and later; `grants.zig`): with an app grant's token in
+//! `Options.auth_token`, the node attests the connection as the app's own web page
+//! (`MessageOrigin::WebApp(<app>)`), so `requireApp` lets it in and the delegate's secrets are
+//! the page's. A token the node won't take still upgrades; the node then sends one error and
+//! closes with 4401 (`error.GrantInvalid`: discard the token), 4403 (`error.GrantNotUsableHere`:
+//! keep it, a setup error) or 4503 (`error.GrantUnavailable`: keep it, retry later), which
+//! whatever call was waiting returns (`closeCode`, `closeReason`). These errors come only on a
+//! connection that sent a token.
+//!
+//! **Subscriptions** (`subscribe`): the node pushes a subscribed contract's changes on the
+//! connection; pushes that arrive while another request waits are kept, and
+//! `nextNotification` returns them in order. A subscription lasts as long as the connection:
+//! the node has no Unsubscribe for clients (freenet-stdlib 0.12.3), and counts at most 500 a
+//! connection (`MAX_SUBSCRIPTIONS_PER_CLIENT`).
+//!
+//! **The node's delegate backoff** (freenet 0.2.173): every delegate error a connection gets
+//! (a delegate's own failure included) makes the node refuse that connection's next requests to
+//! the same delegate for a while (100 ms, doubling to 30 s, cleared by a success:
+//! freenet-core `client_events/websocket.rs`). Such a refusal is `error.DelegateRateLimited`,
+//! with `retryAfter()`; ask again after it.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -52,6 +73,22 @@ pub const Error = error{
     /// the socket's own error).
     ReadFailed,
     WriteFailed,
+    /// (A connection with `Options.auth_token` only.) The node closed it with 4401: the token
+    /// names no grant (revoked, never issued, the node's grant store wiped). Discard the token;
+    /// the user approves a new grant.
+    GrantInvalid,
+    /// (A token connection only.) 4403: this connection can't use a grant (not a direct
+    /// loopback connection, proxied, a hosted node). Keep the token: it's a setup error.
+    GrantNotUsableHere,
+    /// (A token connection only.) 4503: the node can't check grants right now (starting, a
+    /// storage fault). Keep the token and connect again later.
+    GrantUnavailable,
+    /// The node refused a delegate request because the delegate failed on this connection
+    /// recently (freenet 0.2.173's backoff): ask again after `retryAfter()`.
+    DelegateRateLimited,
+    /// `Options.auth_token` holds a character a token can't (a space, a control character,
+    /// anything outside printable ASCII): refused before connecting.
+    InvalidAuthToken,
 } || Allocator.Error || Io.net.Stream.Reader.Error || Io.net.Stream.Writer.Error || SocketReader.ReadError || SocketWriter.WriteError;
 
 pub const Options = struct {
@@ -67,7 +104,14 @@ pub const Options = struct {
     /// state of its own into yet, which code would otherwise read as a valid
     /// empty one.
     empty_is_missing: bool = false,
+    /// An app grant's token (`grants.zig`), sent as `Authorization: Bearer <token>` on the
+    /// WebSocket upgrade; never in the URL. Used only while connecting (not kept).
+    auth_token: ?[]const u8 = null,
 };
+
+/// How many pushes `Client` keeps for `nextNotification` before it drops the oldest
+/// (`Client.notifications_dropped` counts them).
+pub const max_kept_notifications = 1024;
 
 pub const Client = struct {
     gpa: Allocator,
@@ -89,13 +133,40 @@ pub const Client = struct {
     /// See `lastErrorTransient`.
     error_transient: bool = false,
     timeout_buf: [400]u8 = undefined,
+    /// The connection sent an app grant's token (`Options.auth_token`).
+    granted: bool = false,
+    /// See `closeCode`.
+    close_code: ?u16 = null,
+    close_reason_buf: [123]u8 = undefined,
+    close_reason_len: usize = 0,
+    /// See `retryAfter`.
+    retry_after_ms: ?u64 = null,
+    /// Pushes received and not yet taken by `nextNotification`, oldest first (owned with the
+    /// client's `gpa`).
+    notifications: std.ArrayList(Notification) = .empty,
+    /// Pushes dropped because `max_kept_notifications` were waiting.
+    notifications_dropped: u64 = 0,
+    /// Set by the Hub (`hub.zig`), which reads on a thread of its own (`receiveMessage`) and
+    /// writes on another (`writeMessage`): reading then never writes. A ping is answered by the
+    /// next write (`pong_due`), and a close frame isn't echoed.
+    split: bool = false,
+    /// A ping read in `split` mode, answered by the next `writeMessage` (the node doesn't check
+    /// pongs: freenet-core sends a ping every 30 s and closes on a dead socket, not a late pong).
+    pong_due: std.atomic.Value(bool) = .init(false),
+    /// Frames read (any opcode, pings included): the Hub's liveness check.
+    frames_read: std.atomic.Value(u64) = .init(0),
+    /// Streamed responses being put together across `receiveMessage` calls.
+    split_streams: Reassembly = .{},
 
     const Conn = struct {
         stream: Io.net.Stream,
         reader: SocketReader,
         writer: SocketWriter,
-        /// When the current request gives up (`arm`).
+        /// When the current request gives up (`arm`): reads wait until it.
         deadline: Io.Timeout = .none,
+        /// When a write gives up. The blocking client sets it with `deadline` (`arm`); the
+        /// Hub writes on its own thread while a reader thread reads under `deadline`.
+        write_deadline: Io.Timeout = .none,
         read_buf: [64 * 1024]u8,
         write_buf: [64 * 1024]u8,
         node_buf: [300]u8 = undefined,
@@ -112,6 +183,8 @@ pub const Client = struct {
 
     /// `connect` with `options` (a timeout).
     pub fn connectWith(gpa: Allocator, io: Io, host: []const u8, port: u16, options: Options) !Client {
+        // a token is base58: anything else would break the upgrade's header
+        if (options.auth_token) |t| for (t) |ch| if (ch <= ' ' or ch >= 0x7f) return error.InvalidAuthToken;
         const stream = if (Io.net.IpAddress.parse(host, port)) |addr|
             try addr.connect(io, .{ .mode = .stream })
         else |_|
@@ -129,8 +202,9 @@ pub const Client = struct {
         c.conn = conn;
         c.timeout = options.timeout;
         c.empty_is_missing = options.empty_is_missing;
+        c.granted = options.auth_token != null;
         c.arm();
-        c.handshake(host, port) catch |err| {
+        c.handshake(host, port, options.auth_token) catch |err| {
             if (err == error.HandshakeFailed) std.log.scoped(.freenet).err("websocket handshake: {s}", .{c.lastError()});
             return switch (err) { // error.Timeout: the caller knows which node it asked
                 error.ReadFailed => conn.reader.err orelse err,
@@ -148,7 +222,8 @@ pub const Client = struct {
         return .{ .gpa = gpa, .io = io, .in = in, .out = out };
     }
 
-    /// Sends a close frame (when the connection is still up) and releases the socket.
+    /// Sends a close frame (when the connection is still up) and releases the socket and the
+    /// pushes not taken.
     pub fn close(c: *Client) void {
         if (!c.broken) {
             writeFrame(c.out, .connection_close, &.{ 0x03, 0xe8 }, c.mask()) catch {}; // 1000: normal closure
@@ -160,6 +235,36 @@ pub const Client = struct {
             c.gpa.destroy(conn);
             c.conn = null;
         }
+        for (c.notifications.items) |n| n.deinit(c.gpa);
+        c.notifications.deinit(c.gpa);
+        c.notifications = .empty;
+        c.split_streams.deinit(c.gpa);
+        c.split_streams = .{};
+    }
+
+    /// Shuts the socket down both ways (`shutdown(SHUT_RDWR)`, Winsock's `SD_BOTH` on
+    /// Windows), which wakes a read blocked on another thread with an error (on Linux `close`
+    /// alone doesn't). Then join that thread, then `close`. The connection is unusable after.
+    pub fn shutdown(c: *Client) void {
+        c.broken = true;
+        if (c.conn) |conn| conn.stream.shutdown(c.io, .both) catch {};
+    }
+
+    /// The code of the close frame the node sent, once it closed the connection: e.g. 4401,
+    /// 4403, 4503 on a token connection (see `Error`), 1000 for a normal closure.
+    pub fn closeCode(c: *const Client) ?u16 {
+        return c.close_code;
+    }
+
+    /// The close frame's reason text (for the auth codes, the node's prefix:
+    /// "AUTH_TOKEN_INVALID" and so on). Act on `closeCode`, never on this.
+    pub fn closeReason(c: *const Client) []const u8 {
+        return c.close_reason_buf[0..c.close_reason_len];
+    }
+
+    /// After `error.DelegateRateLimited`: how long the node said to wait.
+    pub fn retryAfter(c: *const Client) ?Io.Duration {
+        return if (c.retry_after_ms) |ms| .fromMilliseconds(@intCast(ms)) else null;
     }
 
     /// What the node said when a call failed with `error.NodeError`, or why
@@ -183,17 +288,23 @@ pub const Client = struct {
         return c.error_transient;
     }
 
+    /// Whether the last `error.NodeError` was the node refusing a Subscribe because it lacks
+    /// the contract's code ("contract WASM/parameters not cached locally. PUT the contract or
+    /// GET the contract before subscribing": a keyless `OperationError` on freenet 0.2.173,
+    /// which `lastErrorTransient` counts as the network's): a `get`, then the Subscribe again.
+    pub fn lastErrorNotCached(c: *const Client) bool {
+        return std.ascii.findIgnoreCase(c.lastError(), "not cached locally") != null or
+            std.ascii.findIgnoreCase(c.lastError(), "GET the contract first") != null;
+    }
+
     /// The contract's current state, or null if the node doesn't have it
     /// (`id`: the contract instance id, BLAKE3(code hash ‖ parameters)).
     /// Caller owns the returned bytes.
     pub fn get(c: *Client, gpa: Allocator, id: types.ContractInstanceId) Error!?[]u8 {
-        // ClientRequest::ContractOp(ContractRequest::Get { key, return_contract_code, subscribe, blocking_subscribe })
-        var req: [4 + 4 + 32 + 3]u8 = undefined;
-        @memcpy(req[0..8], &[_]u8{ 1, 0, 0, 0, 2, 0, 0, 0 });
-        @memcpy(req[8..40], &id);
-        @memcpy(req[40..], &[_]u8{ 0, 0, 0 });
+        var req: Request = .{};
+        req.get(id);
         c.arm();
-        c.send(&req) catch |err| return c.ioError(err);
+        c.sendParts(req.parts()) catch |err| return c.ioError(err);
 
         var streams: Reassembly = .{};
         defer streams.deinit(gpa);
@@ -220,7 +331,8 @@ pub const Client = struct {
                     if (f.isNotFound(id)) return null;
                     return error.NodeError;
                 },
-                .put, .updated, .delegate, .ok, .other => {},
+                .notification => |n| try c.keepPush(n),
+                .put, .updated, .delegate, .ok, .subscribed, .other => {},
             }
         }
     }
@@ -230,15 +342,10 @@ pub const Client = struct {
     /// summary (caller owns it). `code_hash` is BLAKE3 of the contract's Wasm.
     /// A refused delta is `error.NodeError` (see `lastError`).
     pub fn update(c: *Client, gpa: Allocator, id: types.ContractInstanceId, code_hash: types.CodeHash, delta: []const u8) Error![]u8 {
-        // ClientRequest::ContractOp(ContractRequest::Update { key: ContractKey, data: UpdateData::Delta })
-        var head: [4 + 4 + 64 + 4 + 8]u8 = undefined;
-        @memcpy(head[0..8], &[_]u8{ 1, 0, 0, 0, 1, 0, 0, 0 });
-        @memcpy(head[8..40], &id);
-        @memcpy(head[40..72], &code_hash);
-        std.mem.writeInt(u32, head[72..76], 1, .little);
-        std.mem.writeInt(u64, head[76..84], delta.len, .little);
+        var req: Request = .{};
+        req.update(id, code_hash, delta);
         c.arm();
-        c.sendParts(&.{ &head, delta }) catch |err| return c.ioError(err);
+        c.sendParts(req.parts()) catch |err| return c.ioError(err);
 
         var streams: Reassembly = .{};
         defer streams.deinit(gpa);
@@ -248,7 +355,8 @@ pub const Client = struct {
             switch (try c.parse(msg)) {
                 .updated => |u| if (std.mem.eql(u8, &u.key.id, &id)) return gpa.dupe(u8, u.summary),
                 .failure => return error.NodeError,
-                .get, .put, .not_found, .delegate, .ok, .other => {},
+                .notification => |n| try c.keepPush(n),
+                .get, .put, .not_found, .delegate, .ok, .subscribed, .other => {},
             }
         }
     }
@@ -272,21 +380,11 @@ pub const Client = struct {
 
     /// `put` with options.
     pub fn putWith(c: *Client, gpa: Allocator, wasm: []const u8, parameters: []const u8, state: []const u8, options: PutOptions) Error!void {
-        const code_hash = types.codeHash(wasm);
         const id = types.contractInstanceId(wasm, parameters);
-        // ClientRequest::ContractOp(ContractRequest::Put { contract: Wasm(V1(WrappedContract {
-        //   data: ContractCode { data, code_hash }, params, key: ContractKey { instance, code } })),
-        //   state, related_contracts: empty, subscribe, blocking_subscribe: false })
-        var head: [4 + 4 + 4 + 4 + 8]u8 = undefined;
-        @memcpy(head[0..16], &[_]u8{ 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 });
-        std.mem.writeInt(u64, head[16..24], wasm.len, .little);
-        var params_len: [8]u8 = undefined;
-        std.mem.writeInt(u64, &params_len, parameters.len, .little);
-        var state_len: [8]u8 = undefined;
-        std.mem.writeInt(u64, &state_len, state.len, .little);
-        const tail = [_]u8{ 0, 0, 0, 0, 0, 0, 0, 0, @intFromBool(options.subscribe), 0 }; // related_contracts: u64 0 entries; subscribe; blocking_subscribe
+        var req: Request = .{};
+        req.put(wasm, parameters, state, options.subscribe);
         c.arm();
-        c.sendParts(&.{ &head, wasm, &code_hash, &params_len, parameters, &id, &code_hash, &state_len, state, &tail }) catch |err| return c.ioError(err);
+        c.sendParts(req.parts()) catch |err| return c.ioError(err);
 
         var streams: Reassembly = .{};
         defer streams.deinit(gpa);
@@ -297,7 +395,8 @@ pub const Client = struct {
                 .put => |k| if (std.mem.eql(u8, &k.id, &id)) return,
                 .updated => |u| if (std.mem.eql(u8, &u.key.id, &id)) return,
                 .failure => return error.NodeError,
-                .get, .not_found, .delegate, .ok, .other => {},
+                .notification => |n| try c.keepPush(n),
+                .get, .not_found, .delegate, .ok, .subscribed, .other => {},
             }
         }
     }
@@ -310,16 +409,10 @@ pub const Client = struct {
     /// tell whether the delegate answers.
     pub fn registerDelegate(c: *Client, gpa: Allocator, wasm: []const u8, parameters: []const u8) Error!void {
         const key = types.delegateKey(wasm, parameters);
-        // ClientRequest::DelegateOp(DelegateRequest::RegisterDelegate { delegate: DelegateContainer::Wasm(V1(Delegate {
-        //   parameters, data: DelegateCode { data, code_hash }, key: DelegateKey { key, code_hash } })), cipher, nonce })
-        var head: [4 * 4 + 8]u8 = undefined;
-        @memcpy(head[0..16], &[_]u8{ 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 });
-        std.mem.writeInt(u64, head[16..24], parameters.len, .little);
-        var wasm_len: [8]u8 = undefined;
-        std.mem.writeInt(u64, &wasm_len, wasm.len, .little);
-        const cipher_nonce: [32 + 24]u8 = @splat(0); // ignored by current nodes
+        var req: Request = .{};
+        req.registerDelegate(wasm, parameters);
         c.arm();
-        c.sendParts(&.{ &head, parameters, &wasm_len, wasm, &key.code_hash, &key.key, &key.code_hash, &cipher_nonce }) catch |err| return c.ioError(err);
+        c.sendParts(req.parts()) catch |err| return c.ioError(err);
 
         var streams: Reassembly = .{};
         defer streams.deinit(gpa);
@@ -329,8 +422,9 @@ pub const Client = struct {
             switch (try c.parse(msg)) {
                 .ok => return,
                 .delegate => |d| if (std.mem.eql(u8, &d.key, &key.key)) return,
-                .failure => return error.NodeError,
-                .get, .put, .not_found, .updated, .other => {},
+                .failure => return c.delegateFailure(),
+                .notification => |n| try c.keepPush(n),
+                .get, .put, .not_found, .updated, .subscribed, .other => {},
             }
         }
     }
@@ -343,12 +437,9 @@ pub const Client = struct {
     /// `error.NodeError`, its message in `lastError`. Free the result with
     /// `deinit`.
     pub fn sendToDelegate(c: *Client, gpa: Allocator, key: types.DelegateKey, parameters: []const u8, payload: []const u8) Error!DelegateReply {
-        // InboundDelegateMsg::ApplicationMessage { payload, context: [], processed: false }
-        var head: [4 + 8]u8 = undefined;
-        std.mem.writeInt(u32, head[0..4], 0, .little);
-        std.mem.writeInt(u64, head[4..12], payload.len, .little);
-        const tail: [9]u8 = @splat(0);
-        return c.delegateRequest(gpa, key, parameters, &.{ &head, payload, &tail });
+        var req: Request = .{};
+        req.delegateMessage(key, parameters, payload);
+        return c.delegateRequest(gpa, key, &req);
     }
 
     /// Answers a delegate's question (`DelegateReply.prompts`) with the
@@ -356,29 +447,14 @@ pub const Client = struct {
     /// freenet.js `DelegateHandle.respond`. The delegate can't tell this
     /// answer from a person's.
     pub fn respondToDelegate(c: *Client, gpa: Allocator, key: types.DelegateKey, parameters: []const u8, request_id: u32, label: []const u8) Error!DelegateReply {
-        // InboundDelegateMsg::UserResponse(UserInputResponse { request_id, response, context: [] })
-        var head: [4 + 4 + 8]u8 = undefined;
-        std.mem.writeInt(u32, head[0..4], 1, .little);
-        std.mem.writeInt(u32, head[4..8], request_id, .little);
-        std.mem.writeInt(u64, head[8..16], label.len, .little);
-        const tail: [8]u8 = @splat(0);
-        return c.delegateRequest(gpa, key, parameters, &.{ &head, label, &tail });
+        var req: Request = .{};
+        req.delegateResponse(key, parameters, request_id, label);
+        return c.delegateRequest(gpa, key, &req);
     }
 
-    fn delegateRequest(c: *Client, gpa: Allocator, key: types.DelegateKey, parameters: []const u8, inbound: []const []const u8) Error!DelegateReply {
-        // ClientRequest::DelegateOp(DelegateRequest::ApplicationMessages { key: DelegateKey, params, inbound: [one] })
-        var head: [8 + 64 + 8]u8 = undefined;
-        @memcpy(head[0..8], &[_]u8{ 0, 0, 0, 0, 0, 0, 0, 0 });
-        @memcpy(head[8..40], &key.key);
-        @memcpy(head[40..72], &key.code_hash);
-        std.mem.writeInt(u64, head[72..80], parameters.len, .little);
-        var parts: [6][]const u8 = undefined;
-        parts[0] = &head;
-        parts[1] = parameters;
-        parts[2] = &[_]u8{ 1, 0, 0, 0, 0, 0, 0, 0 }; // one inbound message
-        @memcpy(parts[3..][0..inbound.len], inbound);
+    fn delegateRequest(c: *Client, gpa: Allocator, key: types.DelegateKey, req: *const Request) Error!DelegateReply {
         c.arm();
-        c.sendParts(parts[0 .. 3 + inbound.len]) catch |err| return c.ioError(err);
+        c.sendParts(req.parts()) catch |err| return c.ioError(err);
 
         var streams: Reassembly = .{};
         defer streams.deinit(gpa);
@@ -392,17 +468,141 @@ pub const Client = struct {
                         else => error.BadResponse,
                     };
                 },
-                .failure => return error.NodeError,
-                .get, .put, .not_found, .updated, .ok, .other => {},
+                .failure => return c.delegateFailure(),
+                .notification => |n| try c.keepPush(n),
+                .get, .put, .not_found, .updated, .ok, .subscribed, .other => {},
             }
         }
     }
 
-    // ---- requests and responses ----
-
-    fn send(c: *Client, payload: []const u8) Error!void {
-        return c.sendParts(&.{payload});
+    /// A delegate request's failure: the node's backoff refusal, or anything else.
+    fn delegateFailure(c: *const Client) Error {
+        return if (c.retry_after_ms != null) error.DelegateRateLimited else error.NodeError;
     }
+
+    // ---- subscriptions ----
+
+    /// Subscribes this connection to the contract `id` (ContractRequest::Subscribe): from now
+    /// on the node pushes its changes here (`nextNotification`), as deltas against `summary`
+    /// when one is given (the summary of the copy the caller holds; the node keeps one per
+    /// connection, and a new Subscribe replaces it), else as whole states. Returns the node's
+    /// `subscribed`. A refusal is `error.NodeError` (see `lastError`): freenet 0.2.167 refuses a
+    /// contract whose code the node lacks ("GET the contract first") and a connection's 501st
+    /// subscription; a Subscribe again of a contract this connection follows isn't counted
+    /// again. The answer can take long (the node may look for the contract on the network:
+    /// up to 120 s), so give the connection a timeout that allows it.
+    pub fn subscribe(c: *Client, gpa: Allocator, id: types.ContractInstanceId, summary: ?[]const u8) Error!bool {
+        var req: Request = .{};
+        req.subscribe(id, summary);
+        c.arm();
+        c.sendParts(req.parts()) catch |err| return c.ioError(err);
+
+        var streams: Reassembly = .{};
+        defer streams.deinit(gpa);
+        while (true) {
+            const msg = c.receive(gpa, &streams) catch |err| return c.ioError(err);
+            defer gpa.free(msg);
+            switch (try c.parse(msg)) {
+                .subscribed => |r| if (std.mem.eql(u8, &r.key.id, &id)) return r.subscribed,
+                .failure => |f| {
+                    if (f.contract) |k| if (!std.mem.eql(u8, &k, &id)) continue; // another contract's
+                    return error.NodeError;
+                },
+                .notification => |n| try c.keepPush(n),
+                .get, .put, .not_found, .updated, .delegate, .ok, .other => {},
+            }
+        }
+    }
+
+    /// The next change the node pushed for a subscribed contract, oldest first: one kept while
+    /// another request waited, else the next to arrive, waiting at most `timeout` (null: no
+    /// limit) for it to start. At that timeout it returns null and the connection stays up
+    /// (no message had begun); once a message has begun, it is read under the connection's own
+    /// timeout. Messages that answer no request are skipped. Free the result with
+    /// `deinit(c.gpa)`: it is owned with the client's allocator.
+    pub fn nextNotification(c: *Client, timeout: ?Io.Duration) Error!?Notification {
+        if (c.notifications.items.len > 0) return c.notifications.orderedRemove(0);
+        const until: Io.Timeout = if (timeout) |d| (Io.Timeout{ .duration = .{ .raw = d, .clock = .awake } }).toDeadline(c.io) else .none;
+        var streams: Reassembly = .{};
+        defer streams.deinit(c.gpa);
+        while (true) {
+            if (c.broken) return error.ConnectionClosed;
+            if (c.in.bufferedLen() == 0) {
+                // wait for the next message to begin: a timeout here is at a frame boundary
+                if (c.conn) |conn| conn.deadline = until;
+                c.in.fillMore() catch |err| switch (err) {
+                    error.ReadFailed => {
+                        const conn = c.conn orelse return c.ioError(error.ReadFailed);
+                        if (if (conn.reader.err) |e| e == error.Timeout else false) {
+                            conn.reader.err = null;
+                            return null;
+                        }
+                        return c.ioError(error.ReadFailed);
+                    },
+                    error.EndOfStream => return c.fail(error.EndOfStream),
+                };
+            }
+            c.arm();
+            const msg = c.receive(c.gpa, &streams) catch |err| return c.ioError(err);
+            defer c.gpa.free(msg);
+            switch (try c.parse(msg)) {
+                .notification => |n| return try n.own(c.gpa),
+                else => {},
+            }
+        }
+    }
+
+    /// Keeps a push that arrived while another request waited (see `nextNotification`).
+    fn keepPush(c: *Client, n: NotificationView) Allocator.Error!void {
+        if (c.notifications.items.len >= max_kept_notifications) {
+            c.notifications.orderedRemove(0).deinit(c.gpa);
+            c.notifications_dropped += 1;
+        }
+        try c.notifications.ensureUnusedCapacity(c.gpa, 1);
+        c.notifications.appendAssumeCapacity(try n.own(c.gpa));
+    }
+
+    // ---- split mode (the Hub: one thread reads, another writes) ----
+
+    /// Turns a connected client over to split mode: reads wait without a deadline (a reader
+    /// thread blocks until a message comes or `shutdown` wakes it), pings are answered by the
+    /// next write, a close frame isn't echoed. Call it before starting the reader thread.
+    pub fn beginSplit(c: *Client) void {
+        c.split = true;
+        if (c.conn) |conn| conn.deadline = .none;
+    }
+
+    /// For a reader thread (`split`): the next complete message from the node, streamed
+    /// responses put back together, read under `conn.deadline` (none: until a message comes
+    /// or the socket is shut down). The caller decodes it (`decodeMessage`) and owns it.
+    pub fn receiveMessage(c: *Client, gpa: Allocator) Error![]u8 {
+        return c.receive(gpa, &c.split_streams) catch |err| return c.ioError(err);
+    }
+
+    /// For the writing thread (`split`): one request (`Request.parts`), preceded by the pong a
+    /// ping read meanwhile is owed; the write gives up at `deadline`. Touches nothing the
+    /// reader thread uses, so it never waits on it. After an error the connection is unusable.
+    pub fn writeMessage(c: *Client, parts: []const []const u8, deadline: Io.Timeout) Error!void {
+        const conn = c.conn orelse return error.ConnectionClosed;
+        conn.write_deadline = deadline;
+        const done = blk: {
+            if (c.pong_due.swap(false, .acq_rel)) writeFrame(c.out, .pong, "", c.mask()) catch |err| break :blk err;
+            var len: u64 = 0;
+            for (parts) |p| len += p.len;
+            const m = c.mask();
+            writeHeader(c.out, .binary, true, len, m) catch |err| break :blk err;
+            var offset: usize = 0;
+            for (parts) |p| {
+                writeMasked(c.out, p, m, offset) catch |err| break :blk err;
+                offset += p.len;
+            }
+            c.out.flush() catch |err| break :blk err;
+            break :blk {};
+        };
+        done catch return conn.writer.err orelse error.WriteFailed;
+    }
+
+    // ---- requests and responses ----
 
     /// One binary message made of `parts`.
     fn sendParts(c: *Client, parts: []const []const u8) Error!void {
@@ -426,7 +626,16 @@ pub const Client = struct {
         while (true) {
             const msg = try c.readMessage(gpa);
             var r: bincode.Reader = .init(msg);
-            if ((r.tag() catch 1) != 0) return msg; // an error, or too short: the caller parses it
+            if ((r.tag() catch 1) != 0) { // an error, or too short: the caller parses it
+                // On a token connection, the node's word before an auth close (4401, 4403,
+                // 4503) answers no request: keep its text and read on to the close.
+                if (c.granted and isAuthRefusal(msg)) {
+                    defer gpa.free(msg);
+                    _ = c.parse(msg) catch {};
+                    continue;
+                }
+                return msg;
+            }
             switch (r.tag() catch return msg) {
                 4 => { // HostResponse::StreamChunk { stream_id, index, total, data }
                     defer gpa.free(msg);
@@ -442,13 +651,18 @@ pub const Client = struct {
         }
     }
 
-    const Key = struct { id: [32]u8, code_hash: [32]u8 };
+    pub const Key = struct { id: [32]u8, code_hash: [32]u8 };
 
-    const Response = union(enum) {
+    /// A decoded message from the node (`decodeMessage`); slices point into the message.
+    pub const Response = union(enum) {
         get: struct { key: Key, state: []const u8 },
         put: Key,
         not_found: [32]u8,
         updated: struct { key: Key, summary: []const u8 },
+        /// ContractResponse::SubscribeResponse { key, subscribed }.
+        subscribed: struct { key: Key, subscribed: bool },
+        /// ContractResponse::UpdateNotification { key, update }: a pushed change.
+        notification: NotificationView,
         /// HostResponse::DelegateResponse: `values` is the encoded Vec<OutboundDelegateMsg>.
         delegate: struct { key: [32]u8, values: []const u8 },
         /// HostResponse::Ok (a registered delegate, among others).
@@ -465,7 +679,8 @@ pub const Client = struct {
             var w: Io.Writer = .fixed(&c.error_buf);
             res.failure.format(&w) catch {};
             c.error_len = w.end;
-            c.error_transient = res.failure.isTransient();
+            c.retry_after_ms = res.failure.retryAfterMs();
+            c.error_transient = res.failure.isTransient() or c.retry_after_ms != null;
         }
         return res;
     }
@@ -479,16 +694,18 @@ pub const Client = struct {
         return m;
     }
 
-    fn handshake(c: *Client, host: []const u8, port: u16) !void {
+    fn handshake(c: *Client, host: []const u8, port: u16, auth_token: ?[]const u8) !void {
         var nonce: [16]u8 = undefined;
         c.io.random(&nonce);
         var key: [24]u8 = undefined;
         _ = std.base64.standard.Encoder.encode(&key, &nonce);
         const bracket = std.mem.indexOfScalar(u8, host, ':') != null; // an IPv6 literal
         try c.out.print("GET " ++ endpoint ++ " HTTP/1.1\r\nHost: {s}{s}{s}:{d}\r\n" ++
-            "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {s}\r\nSec-WebSocket-Version: 13\r\n\r\n", .{
+            "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {s}\r\nSec-WebSocket-Version: 13\r\n", .{
             if (bracket) "[" else "", host, if (bracket) "]" else "", port, &key,
         });
+        if (auth_token) |t| try c.out.print("Authorization: Bearer {s}\r\n", .{t});
+        try c.out.writeAll("\r\n");
         try c.out.flush();
         try c.readHandshakeResponse(&key);
     }
@@ -531,22 +748,32 @@ pub const Client = struct {
         var started = false;
         while (true) {
             const h = readHeader(c.in) catch |err| return c.fail(err);
+            _ = c.frames_read.fetchAdd(1, .monotonic);
             if (h.opcode.isControl()) {
                 var buf: [125]u8 = undefined;
                 const payload = buf[0..@intCast(h.len)];
                 c.in.readSliceAll(payload) catch |err| return c.fail(err);
                 if (h.mask) |m| applyMask(payload, m, 0);
                 switch (h.opcode) {
-                    .ping => {
+                    .ping => if (c.split) c.pong_due.store(true, .release) else {
                         try writeFrame(c.out, .pong, payload, c.mask());
                         try c.out.flush();
                     },
                     .connection_close => {
-                        // Echo the status code, as RFC 6455 asks.
-                        writeFrame(c.out, .connection_close, payload[0..@min(payload.len, 2)], c.mask()) catch {};
-                        c.out.flush() catch {};
+                        if (payload.len >= 2) {
+                            c.close_code = std.mem.readInt(u16, payload[0..2], .big);
+                            const reason = payload[2..];
+                            @memcpy(c.close_reason_buf[0..reason.len], reason);
+                            c.close_reason_len = reason.len;
+                        }
+                        // Echo the status code, as RFC 6455 asks (not from a split reader: the
+                        // writer's thread may be mid-frame; the socket closes anyway).
+                        if (!c.split) {
+                            writeFrame(c.out, .connection_close, payload[0..@min(payload.len, 2)], c.mask()) catch {};
+                            c.out.flush() catch {};
+                        }
                         c.broken = true;
-                        return error.ConnectionClosed;
+                        return c.closedError();
                     },
                     else => {}, // pong
                 }
@@ -566,9 +793,37 @@ pub const Client = struct {
     fn fail(c: *Client, err: (Io.Reader.Error || error{ ProtocolError, MessageTooLong })) Error {
         c.broken = true;
         return switch (err) {
-            error.EndOfStream => error.ConnectionClosed,
+            error.EndOfStream => c.closedError(),
             else => |e| e,
         };
+    }
+
+    /// `error.ConnectionClosed`, or on a token connection the grant error its close code says.
+    fn closedError(c: *const Client) Error {
+        if (!c.granted) return error.ConnectionClosed;
+        return switch (c.close_code orelse return error.ConnectionClosed) {
+            4401 => error.GrantInvalid,
+            4403 => error.GrantNotUsableHere,
+            4503 => error.GrantUnavailable,
+            else => error.ConnectionClosed,
+        };
+    }
+
+    /// On a token connection whose write failed before the node's close was read (a request
+    /// sent right after an upgrade the node then refused: the socket is already shut, so the
+    /// write fails with SocketUnconnected or a reset): reads what the node sent before it
+    /// closed, for a second at most, so the close code still says why.
+    fn readClose(c: *Client) void {
+        const conn = c.conn orelse return;
+        conn.deadline = (Io.Timeout{ .duration = .{ .raw = .fromSeconds(1), .clock = .awake } }).toDeadline(c.io);
+        c.broken = false; // readMessage reads; nothing is written but the echo of the close
+        defer c.broken = true;
+        var streams: Reassembly = .{};
+        defer streams.deinit(c.gpa);
+        while (c.close_code == null) {
+            const msg = c.receive(c.gpa, &streams) catch return;
+            c.gpa.free(msg);
+        }
     }
 
     /// For a failed send or receive: the connection may be mid-frame, so it
@@ -582,7 +837,12 @@ pub const Client = struct {
             error.WriteFailed => conn.writer.err orelse err,
             else => err,
         };
-        if (e == error.Timeout) c.setError("{s}", .{c.timeoutText()});
+        if (e == error.Timeout) {
+            c.setError("{s}", .{c.timeoutText()});
+            return e;
+        }
+        if (c.granted and err == error.WriteFailed and c.close_code == null) c.readClose();
+        if (c.granted and c.close_code != null) return c.closedError();
         return e;
     }
 
@@ -590,6 +850,7 @@ pub const Client = struct {
     fn arm(c: *Client) void {
         const conn = c.conn orelse return;
         conn.deadline = if (c.timeout) |d| (Io.Timeout{ .duration = .{ .raw = d, .clock = .awake } }).toDeadline(c.io) else .none;
+        conn.write_deadline = conn.deadline;
     }
 
     fn timeoutText(c: *Client) []const u8 {
@@ -607,6 +868,223 @@ pub const Client = struct {
         c.error_len = if (std.fmt.bufPrint(&c.error_buf, fmt, args)) |s| s.len else |_| c.error_buf.len;
     }
 };
+
+/// One request to the node as the parts of one binary message (bincode, as freenet-stdlib's
+/// `ClientRequest`): the blocking `Client` and the Hub send the same bytes. Build it in place
+/// (`var r: Request = .{}; r.get(id);`) and don't copy it after: `parts()` points into it and
+/// into the slices it was given.
+pub const Request = struct {
+    buf: [256]u8 = undefined,
+    used: usize = 0,
+    list: [12][]const u8 = undefined,
+    n: usize = 0,
+
+    pub fn parts(r: *const Request) []const []const u8 {
+        return r.list[0..r.n];
+    }
+
+    fn bytes(r: *Request, b: []const u8) void {
+        @memcpy(r.buf[r.used..][0..b.len], b);
+        r.list[r.n] = r.buf[r.used..][0..b.len];
+        r.used += b.len;
+        r.n += 1;
+    }
+
+    fn slice(r: *Request, b: []const u8) void {
+        r.list[r.n] = b;
+        r.n += 1;
+    }
+
+    fn len(r: *Request, n: usize) void {
+        var b: [8]u8 = undefined;
+        std.mem.writeInt(u64, &b, n, .little);
+        r.bytes(&b);
+    }
+
+    /// ContractRequest::Get { key, return_contract_code: false, subscribe: false, blocking_subscribe: false }
+    pub fn get(r: *Request, id: types.ContractInstanceId) void {
+        r.bytes(&([_]u8{ 1, 0, 0, 0, 2, 0, 0, 0 } ++ id ++ [_]u8{ 0, 0, 0 }));
+    }
+
+    /// ContractRequest::Update { key: ContractKey, data: UpdateData::Delta }
+    pub fn update(r: *Request, id: types.ContractInstanceId, code_hash: types.CodeHash, delta: []const u8) void {
+        r.bytes(&([_]u8{ 1, 0, 0, 0, 1, 0, 0, 0 } ++ id ++ code_hash ++ [_]u8{ 1, 0, 0, 0 }));
+        r.len(delta.len);
+        r.slice(delta);
+    }
+
+    /// ContractRequest::Put { contract: Wasm(V1(WrappedContract { data: ContractCode { data,
+    /// code_hash }, params, key: ContractKey { instance, code } })), state, related_contracts:
+    /// empty, subscribe, blocking_subscribe: false }
+    pub fn put(r: *Request, wasm: []const u8, parameters: []const u8, state: []const u8, subscribe_too: bool) void {
+        const code_hash = types.codeHash(wasm);
+        const id = types.contractInstanceId(wasm, parameters);
+        r.bytes(&[_]u8{ 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 });
+        r.len(wasm.len);
+        r.slice(wasm);
+        r.bytes(&code_hash);
+        r.len(parameters.len);
+        r.slice(parameters);
+        r.bytes(&(id ++ code_hash));
+        r.len(state.len);
+        r.slice(state);
+        r.bytes(&[_]u8{ 0, 0, 0, 0, 0, 0, 0, 0, @intFromBool(subscribe_too), 0 }); // related_contracts: 0 entries; subscribe; blocking_subscribe
+    }
+
+    /// ContractRequest::Subscribe { key: ContractInstanceId, summary: Option<StateSummary> }
+    pub fn subscribe(r: *Request, id: types.ContractInstanceId, summary: ?[]const u8) void {
+        r.bytes(&([_]u8{ 1, 0, 0, 0, 3, 0, 0, 0 } ++ id));
+        if (summary) |sum| {
+            r.bytes(&.{1});
+            r.len(sum.len);
+            r.slice(sum);
+        } else r.bytes(&.{0});
+    }
+
+    /// DelegateRequest::RegisterDelegate { delegate: DelegateContainer::Wasm(V1(Delegate {
+    /// parameters, data: DelegateCode { data, code_hash }, key: DelegateKey { key, code_hash }
+    /// })), cipher, nonce }
+    pub fn registerDelegate(r: *Request, wasm: []const u8, parameters: []const u8) void {
+        const key = types.delegateKey(wasm, parameters);
+        r.bytes(&[_]u8{ 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 });
+        r.len(parameters.len);
+        r.slice(parameters);
+        r.len(wasm.len);
+        r.slice(wasm);
+        r.bytes(&(key.code_hash ++ key.key ++ key.code_hash));
+        r.bytes(&@as([32 + 24]u8, @splat(0))); // cipher, nonce: ignored by current nodes
+    }
+
+    /// DelegateRequest::ApplicationMessages { key, params, inbound: [ApplicationMessage {
+    /// payload, context: [], processed: false }] }
+    pub fn delegateMessage(r: *Request, key: types.DelegateKey, parameters: []const u8, payload: []const u8) void {
+        r.delegateHead(key, parameters);
+        r.bytes(&.{ 0, 0, 0, 0 });
+        r.len(payload.len);
+        r.slice(payload);
+        r.bytes(&@as([9]u8, @splat(0)));
+    }
+
+    /// The same with one UserResponse(UserInputResponse { request_id, response, context: [] }).
+    pub fn delegateResponse(r: *Request, key: types.DelegateKey, parameters: []const u8, request_id: u32, label: []const u8) void {
+        r.delegateHead(key, parameters);
+        var head: [8]u8 = undefined;
+        std.mem.writeInt(u32, head[0..4], 1, .little);
+        std.mem.writeInt(u32, head[4..8], request_id, .little);
+        r.bytes(&head);
+        r.len(label.len);
+        r.slice(label);
+        r.bytes(&@as([8]u8, @splat(0)));
+    }
+
+    fn delegateHead(r: *Request, key: types.DelegateKey, parameters: []const u8) void {
+        r.bytes(&([_]u8{ 0, 0, 0, 0, 0, 0, 0, 0 } ++ key.key ++ key.code_hash));
+        r.len(parameters.len);
+        r.slice(parameters);
+        r.bytes(&[_]u8{ 1, 0, 0, 0, 0, 0, 0, 0 }); // one inbound message
+    }
+};
+
+// ---- one HTTP request (app grants) ----
+
+/// An HTTP answer (`httpExchange`): its status and body (owned).
+pub const HttpAnswer = struct {
+    status: u16,
+    body: []u8,
+
+    pub fn deinit(a: HttpAnswer, gpa: Allocator) void {
+        gpa.free(a.body);
+    }
+};
+
+/// The largest HTTP body `httpExchange` reads (the node's grant answers are a few hundred bytes).
+pub const max_http_body = 64 * 1024;
+
+/// One HTTP/1.1 request on a connection of its own (`Connection: close`), the whole exchange
+/// within `timeout`: for the node's app-grant endpoints (`grants.zig`), which take requests
+/// only from native programs: no `Origin` and no `Sec-Fetch-*` header is ever sent. `Host`
+/// is `<host>:<port>` as given, so give the loopback address the user will open the
+/// approval link at (the node builds the link from it). A JSON `body` goes with its
+/// `Content-Type` and `Content-Length`.
+pub fn httpExchange(gpa: Allocator, io: Io, host: []const u8, port: u16, method: []const u8, path: []const u8, json_body: ?[]const u8, timeout: ?Io.Duration) !HttpAnswer {
+    const stream = if (Io.net.IpAddress.parse(host, port)) |addr|
+        try addr.connect(io, .{ .mode = .stream })
+    else |_|
+        try (try Io.net.HostName.init(host)).connect(io, port, .{ .mode = .stream });
+    defer stream.close(io);
+    const conn = try gpa.create(Client.Conn);
+    defer gpa.destroy(conn);
+    conn.* = .{ .stream = stream, .reader = undefined, .writer = undefined, .read_buf = undefined, .write_buf = undefined };
+    conn.reader = .init(conn, io, &conn.read_buf);
+    conn.writer = .init(conn, io, &conn.write_buf);
+    conn.deadline = if (timeout) |d| (Io.Timeout{ .duration = .{ .raw = d, .clock = .awake } }).toDeadline(io) else .none;
+    conn.write_deadline = conn.deadline;
+    const out = &conn.writer.interface;
+    const in = &conn.reader.interface;
+    return exchange(gpa, in, out, host, port, method, path, json_body) catch |err| switch (err) {
+        error.ReadFailed => conn.reader.err orelse err,
+        error.WriteFailed => conn.writer.err orelse err,
+        else => err,
+    };
+}
+
+fn exchange(gpa: Allocator, in: *Io.Reader, out: *Io.Writer, host: []const u8, port: u16, method: []const u8, path: []const u8, json_body: ?[]const u8) !HttpAnswer {
+    const bracket = std.mem.indexOfScalar(u8, host, ':') != null; // an IPv6 literal
+    try out.print("{s} {s} HTTP/1.1\r\nHost: {s}{s}{s}:{d}\r\nConnection: close\r\nAccept: application/json\r\n", .{
+        method, path, if (bracket) "[" else "", host, if (bracket) "]" else "", port,
+    });
+    if (json_body) |b| {
+        try out.print("Content-Type: application/json\r\nContent-Length: {d}\r\n\r\n", .{b.len});
+        try out.writeAll(b);
+    } else try out.writeAll("Content-Length: 0\r\n\r\n");
+    try out.flush();
+
+    const status_line = trimLine(try in.takeDelimiterInclusive('\n'));
+    var parts = std.mem.tokenizeScalar(u8, status_line, ' ');
+    _ = parts.next(); // HTTP/1.1
+    const status = std.fmt.parseInt(u16, parts.next() orelse "", 10) catch return error.BadResponse;
+    var length: ?usize = null;
+    var chunked = false;
+    while (true) {
+        const line = trimLine(try in.takeDelimiterInclusive('\n'));
+        if (line.len == 0) break;
+        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+        const name = line[0..colon];
+        const value = std.mem.trim(u8, line[colon + 1 ..], " \t");
+        if (std.ascii.eqlIgnoreCase(name, "content-length")) {
+            length = std.fmt.parseInt(usize, value, 10) catch return error.BadResponse;
+        } else if (std.ascii.eqlIgnoreCase(name, "transfer-encoding")) {
+            chunked = std.ascii.findIgnoreCase(value, "chunked") != null;
+        }
+    }
+    var body: std.ArrayList(u8) = .empty;
+    errdefer body.deinit(gpa);
+    if (chunked) {
+        while (true) {
+            const size_line = trimLine(try in.takeDelimiterInclusive('\n'));
+            const size_text = size_line[0 .. std.mem.indexOfScalar(u8, size_line, ';') orelse size_line.len];
+            const size = std.fmt.parseInt(usize, size_text, 16) catch return error.BadResponse;
+            if (size == 0) break;
+            if (size > max_http_body - body.items.len) return error.MessageTooLong;
+            try in.readSliceAll(try body.addManyAsSlice(gpa, size));
+            _ = try in.takeDelimiterInclusive('\n'); // the chunk's CRLF
+        }
+    } else if (length) |n| {
+        if (n > max_http_body) return error.MessageTooLong;
+        try in.readSliceAll(try body.addManyAsSlice(gpa, n));
+    } else {
+        // to the end of the connection
+        while (true) {
+            const b = in.takeByte() catch |err| switch (err) {
+                error.EndOfStream => break,
+                else => return err,
+            };
+            if (body.items.len == max_http_body) return error.MessageTooLong;
+            try body.append(gpa, b);
+        }
+    }
+    return .{ .status = status, .body = try body.toOwnedSlice(gpa) };
+}
 
 // ---- the socket, with the request's deadline ----
 
@@ -719,7 +1197,7 @@ const SocketWriter = struct {
             .header = io_w.buffered(),
             .data = data,
             .splat = splat,
-        } }, w.conn.deadline) catch |err| {
+        } }, w.conn.write_deadline) catch |err| {
             w.err = err;
             return error.WriteFailed;
         };
@@ -836,6 +1314,130 @@ fn applyMask(data: []u8, mask: [4]u8, offset: usize) void {
 
 // ---- responses ----
 
+/// Decodes one whole message from the node (`Result<HostResponse, ClientError>`, streamed
+/// responses reassembled): the parts this client acts on, slices into `msg`. For programs that
+/// read the connection themselves.
+pub fn decodeMessage(msg: []const u8) bincode.Error!Client.Response {
+    return decodeResponse(msg);
+}
+
+/// A pushed change (`UpdateData`), its bytes owned (`Client.nextNotification`).
+pub const Notification = struct {
+    key: Client.Key,
+    update: Update,
+
+    /// freenet-stdlib's six `UpdateData` kinds.
+    pub const Update = union(enum) {
+        state: []u8,
+        delta: []u8,
+        state_and_delta: struct { state: []u8, delta: []u8 },
+        related_state: struct { related_to: [32]u8, state: []u8 },
+        related_delta: struct { related_to: [32]u8, delta: []u8 },
+        related_state_and_delta: struct { related_to: [32]u8, state: []u8, delta: []u8 },
+    };
+
+    pub fn deinit(n: Notification, gpa: Allocator) void {
+        switch (n.update) {
+            .state => |b| gpa.free(b),
+            .delta => |b| gpa.free(b),
+            .state_and_delta => |u| {
+                gpa.free(u.state);
+                gpa.free(u.delta);
+            },
+            .related_state => |u| gpa.free(u.state),
+            .related_delta => |u| gpa.free(u.delta),
+            .related_state_and_delta => |u| {
+                gpa.free(u.state);
+                gpa.free(u.delta);
+            },
+        }
+    }
+};
+
+/// A pushed change as decoded, its bytes still in the message.
+pub const NotificationView = struct {
+    key: Client.Key,
+    kind: std.meta.Tag(Notification.Update),
+    related_to: [32]u8 = @splat(0),
+    state: []const u8 = "",
+    delta: []const u8 = "",
+
+    pub fn own(v: NotificationView, gpa: Allocator) Allocator.Error!Notification {
+        const state = try gpa.dupe(u8, v.state);
+        errdefer gpa.free(state);
+        const delta = try gpa.dupe(u8, v.delta);
+        errdefer gpa.free(delta);
+        const update: Notification.Update = switch (v.kind) {
+            .state => blk: {
+                gpa.free(delta);
+                break :blk .{ .state = state };
+            },
+            .delta => blk: {
+                gpa.free(state);
+                break :blk .{ .delta = delta };
+            },
+            .state_and_delta => .{ .state_and_delta = .{ .state = state, .delta = delta } },
+            .related_state => blk: {
+                gpa.free(delta);
+                break :blk .{ .related_state = .{ .related_to = v.related_to, .state = state } };
+            },
+            .related_delta => blk: {
+                gpa.free(state);
+                break :blk .{ .related_delta = .{ .related_to = v.related_to, .delta = delta } };
+            },
+            .related_state_and_delta => .{ .related_state_and_delta = .{ .related_to = v.related_to, .state = state, .delta = delta } },
+        };
+        return .{ .key = v.key, .update = update };
+    }
+};
+
+/// UpdateData { State(0) | Delta(1) | StateAndDelta(2) | RelatedState(3) | RelatedDelta(4) |
+/// RelatedStateAndDelta(5) } (freenet-stdlib `contract_interface/update.rs`).
+fn decodeUpdateData(r: *bincode.Reader, key: Client.Key) bincode.Error!NotificationView {
+    var v: NotificationView = .{ .key = key, .kind = .state };
+    switch (try r.tag()) {
+        0 => v.state = try r.bytes(),
+        1 => {
+            v.kind = .delta;
+            v.delta = try r.bytes();
+        },
+        2 => {
+            v.kind = .state_and_delta;
+            v.state = try r.bytes();
+            v.delta = try r.bytes();
+        },
+        3 => {
+            v.kind = .related_state;
+            v.related_to = try r.array(32);
+            v.state = try r.bytes();
+        },
+        4 => {
+            v.kind = .related_delta;
+            v.related_to = try r.array(32);
+            v.delta = try r.bytes();
+        },
+        5 => {
+            v.kind = .related_state_and_delta;
+            v.related_to = try r.array(32);
+            v.state = try r.bytes();
+            v.delta = try r.bytes();
+        },
+        else => return error.InvalidOption, // an unknown kind: `BadResponse`
+    }
+    return v;
+}
+
+/// The node's error before an auth close: `Err(Unhandled { cause: "AUTH_TOKEN_…: …" })`
+/// (freenet-core `client_events/websocket.rs`, `AUTH_TOKEN_*_ERROR`): connection-level, never a
+/// request's answer.
+pub fn isAuthRefusal(msg: []const u8) bool {
+    var r: bincode.Reader = .init(msg);
+    if ((r.tag() catch return false) != 1) return false;
+    if ((r.tag() catch return false) != 6) return false; // ErrorKind::Unhandled
+    const cause = r.bytes() catch return false;
+    return std.mem.startsWith(u8, cause, "AUTH_TOKEN_");
+}
+
 /// What a delegate sent back for one message (`Client.sendToDelegate`).
 pub const DelegateReply = struct {
     /// Its replies (`OutboundDelegateMsg::ApplicationMessage` payloads), in order.
@@ -864,7 +1466,8 @@ pub const DelegateReply = struct {
 
     /// Decodes a Vec<OutboundDelegateMsg>, as freenet.js does: replies and
     /// prompts; it stops at any other variant (none is meant for the client).
-    fn decode(gpa: Allocator, values: []const u8) (bincode.Error || Allocator.Error)!DelegateReply {
+    /// A `DelegateResponse`'s `values` (Vec<OutboundDelegateMsg>), decoded and owned.
+    pub fn decode(gpa: Allocator, values: []const u8) (bincode.Error || Allocator.Error)!DelegateReply {
         var arena: std.heap.ArenaAllocator = .init(gpa); // only for the lists while decoding
         defer arena.deinit();
         var payloads: std.ArrayList([]const u8) = .empty;
@@ -917,21 +1520,49 @@ pub const DelegateReply = struct {
 };
 
 /// A `ClientError` from the node, as freenet.js names it: `kind` is the
-/// node's variant name.
-const Failure = struct {
+/// node's variant name. Its slices point into the message it was decoded from.
+pub const Failure = struct {
     kind: []const u8,
     contract: ?[32]u8 = null,
     cause: []const u8 = "",
 
     /// The node's ways of saying it doesn't have the contract.
-    fn isNotFound(f: Failure, id: [32]u8) bool {
+    pub fn isNotFound(f: Failure, id: [32]u8) bool {
         if (f.contract) |k| if (!std.mem.eql(u8, &k, &id)) return false;
         return std.mem.eql(u8, f.kind, "MissingContract") or
             (std.mem.eql(u8, f.kind, "Get") and std.ascii.findIgnoreCase(f.cause, "not found") != null);
     }
 
+    /// Whether the failure names the contract `id`: in its key, or (an `OperationError`'s
+    /// text, "Cannot subscribe to contract <id>: …") its base58 in the cause.
+    pub fn names(f: Failure, id: [32]u8) bool {
+        if (f.contract) |k| return std.mem.eql(u8, &k, &id);
+        var buf: [64]u8 = undefined;
+        const b58 = types.encodeBase58(&buf, &id);
+        return std.mem.indexOf(u8, f.cause, b58) != null;
+    }
+
+    /// Whether it names any contract (by key; a cause text isn't looked at).
+    pub fn keyed(f: Failure) bool {
+        return f.contract != null;
+    }
+
+    /// The node's delegate backoff refusal (freenet 0.2.173, `client_events/websocket.rs`):
+    /// `DelegateError::ExecutionError("delegate <key> is rate limited after repeated failures;
+    /// retry in <n> ms")`; the wait in milliseconds, else null.
+    pub fn retryAfterMs(f: Failure) ?u64 {
+        if (!std.mem.eql(u8, f.kind, "DelegateExecutionError")) return null;
+        if (!std.mem.startsWith(u8, f.cause, "delegate ")) return null;
+        const marker = " is rate limited after repeated failures; retry in ";
+        const at = std.mem.indexOf(u8, f.cause, marker) orelse return null;
+        const rest = f.cause[at + marker.len ..];
+        const end = std.mem.indexOfScalar(u8, rest, ' ') orelse return null;
+        if (!std.mem.eql(u8, rest[end..], " ms")) return null;
+        return std.fmt.parseInt(u64, rest[0..end], 10) catch null;
+    }
+
     /// See `Client.lastErrorTransient`.
-    fn isTransient(f: Failure) bool {
+    pub fn isTransient(f: Failure) bool {
         const network = [_][]const u8{ "OperationError", "FailedOperation", "EmptyRing", "PeerNotJoined", "NodeUnavailable", "Disconnect", "ChannelClosed", "TransportProtocolDisconnect", "Timeout" };
         for (network) |k| if (std.mem.eql(u8, f.kind, k)) return true;
         const contract = [_][]const u8{ "Get", "Put", "Update", "Subscribe" };
@@ -942,7 +1573,7 @@ const Failure = struct {
         return false;
     }
 
-    fn format(f: Failure, w: *Io.Writer) Io.Writer.Error!void {
+    pub fn format(f: Failure, w: *Io.Writer) Io.Writer.Error!void {
         try w.writeAll(f.kind);
         if (f.contract) |k| {
             var buf: [64]u8 = undefined;
@@ -987,9 +1618,17 @@ fn decodeResponse(msg: []const u8) bincode.Error!Client.Response {
             return .{ .get = .{ .key = key, .state = try r.bytes() } };
         },
         1 => return .{ .put = try decodeKey(&r) }, // PutResponse { key }
+        2 => { // UpdateNotification { key, update: UpdateData }
+            const key = try decodeKey(&r);
+            return .{ .notification = try decodeUpdateData(&r, key) };
+        },
         3 => { // UpdateResponse { key, summary }
             const key = try decodeKey(&r);
             return .{ .updated = .{ .key = key, .summary = try r.bytes() } };
+        },
+        4 => { // SubscribeResponse { key, subscribed }
+            const key = try decodeKey(&r);
+            return .{ .subscribed = .{ .key = key, .subscribed = try r.boolean() } };
         },
         5 => return .{ .not_found = try r.array(32) }, // NotFound { instance_id }
         else => return .other,
@@ -1315,4 +1954,137 @@ test "reassembly: chunks out of order, repeats ignored" {
     try testing.expectEqualStrings("abbccc", whole);
     try testing.expectEqual(@as(usize, 1), a.streams.items.len);
     try testing.expectError(error.BadResponse, a.add(testing.allocator, 9, 2, 2, "y"));
+}
+
+/// A node on a loopback socket for the tests below: answers the upgrade (keeping the request's
+/// headers), then runs `script` on the connection.
+const ScriptedNode = struct {
+    server: Io.net.Server,
+    headers_buf: [2048]u8 = undefined,
+    headers_len: usize = 0,
+
+    fn listen(io: Io) !ScriptedNode {
+        var addr: Io.net.IpAddress = try .parse("127.0.0.1", 0);
+        return .{ .server = try addr.listen(io, .{}) };
+    }
+
+    fn port(n: *ScriptedNode) u16 {
+        return n.server.socket.address.getPort();
+    }
+
+    fn headers(n: *const ScriptedNode) []const u8 {
+        return n.headers_buf[0..n.headers_len];
+    }
+
+    /// Accepts one connection, answers its upgrade, then calls `script(stream, io)`.
+    fn serve(n: *ScriptedNode, io: Io, script: *const fn (Io.net.Stream, Io) void) void {
+        const s = n.server.accept(io) catch return;
+        defer s.close(io);
+        var rbuf: [4096]u8 = undefined;
+        var r = s.reader(io, &rbuf);
+        var key_buf: [64]u8 = undefined;
+        var key: []const u8 = "";
+        while (r.interface.takeDelimiterInclusive('\n')) |line| {
+            const room = n.headers_buf.len - n.headers_len;
+            const k = @min(room, line.len);
+            @memcpy(n.headers_buf[n.headers_len..][0..k], line[0..k]);
+            n.headers_len += k;
+            const l = trimLine(line);
+            if (l.len == 0) break;
+            if (std.ascii.startsWithIgnoreCase(l, "sec-websocket-key:")) {
+                const v = std.mem.trim(u8, l["sec-websocket-key:".len..], " ");
+                @memcpy(key_buf[0..v.len], v);
+                key = key_buf[0..v.len];
+            }
+        } else |_| return;
+        var wbuf: [512]u8 = undefined;
+        var w = s.writer(io, &wbuf);
+        w.interface.print("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {s}\r\n\r\n", .{&acceptKey(key)}) catch return;
+        w.interface.flush() catch return;
+        script(s, io);
+    }
+
+    /// Writes one unmasked server frame.
+    fn frame(s: Io.net.Stream, io: Io, opcode: u4, payload: []const u8) void {
+        var wbuf: [4096]u8 = undefined;
+        var w = s.writer(io, &wbuf);
+        const head = [_]u8{ 0x80 | @as(u8, opcode), @intCast(payload.len) };
+        w.interface.writeAll(&head) catch return;
+        w.interface.writeAll(payload) catch return;
+        w.interface.flush() catch return;
+    }
+};
+
+test "grant token: sent as Authorization: Bearer on the upgrade, never in the URL" {
+    const io = std.testing.io;
+    var node = try ScriptedNode.listen(io);
+    defer node.server.deinit(io);
+    const Script = struct {
+        fn run(_: Io.net.Stream, io_: Io) void {
+            io_.sleep(.fromMilliseconds(200), .awake) catch {};
+        }
+    };
+    var task = try io.concurrent(ScriptedNode.serve, .{ &node, io, &Script.run });
+    var c = try Client.connectWith(std.testing.allocator, io, "127.0.0.1", node.port(), .{ .timeout = .fromSeconds(5), .auth_token = "4Ju9aVeKnvT2Sfbw7cP3" });
+    c.close();
+    task.await(io);
+    try testing.expect(std.mem.indexOf(u8, node.headers(), "\r\nAuthorization: Bearer 4Ju9aVeKnvT2Sfbw7cP3\r\n") != null);
+    try testing.expect(std.mem.startsWith(u8, node.headers(), "GET " ++ endpoint ++ " HTTP/1.1\r\n"));
+    // a token that would break the header is refused before anything is sent
+    try testing.expectError(error.InvalidAuthToken, Client.connectWith(std.testing.allocator, io, "127.0.0.1", node.port(), .{ .timeout = .fromSeconds(1), .auth_token = "a\r\nX-Evil: 1" }));
+}
+
+test "nextNotification: a quiet connection times out to null and stays up" {
+    const io = std.testing.io;
+    var node = try ScriptedNode.listen(io);
+    defer node.server.deinit(io);
+    const Script = struct {
+        fn run(s: Io.net.Stream, io_: Io) void {
+            io_.sleep(.fromMilliseconds(400), .awake) catch {};
+            // Ok(ContractResponse::UpdateNotification { key, update: Delta("dd") })
+            const push = [_]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0 } ++ @as([32]u8, @splat(1)) ++ @as([32]u8, @splat(2)) ++
+                [_]u8{ 1, 0, 0, 0 } ++ [_]u8{ 2, 0, 0, 0, 0, 0, 0, 0, 'd', 'd' };
+            ScriptedNode.frame(s, io_, 2, &push);
+            io_.sleep(.fromMilliseconds(300), .awake) catch {};
+        }
+    };
+    var task = try io.concurrent(ScriptedNode.serve, .{ &node, io, &Script.run });
+    defer task.cancel(io);
+    var c = try Client.connectWith(std.testing.allocator, io, "127.0.0.1", node.port(), .{ .timeout = .fromSeconds(5) });
+    defer c.close();
+    try testing.expect(try c.nextNotification(.fromMilliseconds(100)) == null);
+    try testing.expect(!c.broken);
+    const n = (try c.nextNotification(.fromSeconds(5))).?;
+    defer n.deinit(c.gpa);
+    try testing.expectEqualStrings("dd", n.update.delta);
+}
+
+test "grant: the node refused the token and closed before the client wrote: still the close code" {
+    const io = std.testing.io;
+    for (0..5) |_| {
+        var node = try ScriptedNode.listen(io);
+        defer node.server.deinit(io);
+        const Script = struct {
+            fn run(s: Io.net.Stream, io_: Io) void {
+                // Err(Unhandled { cause: "AUTH_TOKEN_INVALID: …" }), then close 4401, then gone
+                const cause = "AUTH_TOKEN_INVALID: the grant was revoked";
+                var msg: [8 + 8 + cause.len]u8 = undefined;
+                @memcpy(msg[0..8], &[_]u8{ 1, 0, 0, 0, 6, 0, 0, 0 });
+                std.mem.writeInt(u64, msg[8..16], cause.len, .little);
+                @memcpy(msg[16..], cause);
+                ScriptedNode.frame(s, io_, 2, &msg);
+                ScriptedNode.frame(s, io_, 8, &([_]u8{ 0x11, 0x31 } ++ "AUTH_TOKEN_INVALID".*));
+                s.shutdown(io_, .both) catch {};
+            }
+        };
+        var task = try io.concurrent(ScriptedNode.serve, .{ &node, io, &Script.run });
+        var c = try Client.connectWith(std.testing.allocator, io, "127.0.0.1", node.port(), .{ .timeout = .fromSeconds(5), .auth_token = "tok" });
+        defer c.close();
+        task.await(io);
+        io.sleep(.fromMilliseconds(50), .awake) catch {}; // the node has hung up before the request
+        const key: types.DelegateKey = .{ .key = @splat(4), .code_hash = @splat(5) };
+        try testing.expectError(error.GrantInvalid, c.sendToDelegate(std.testing.allocator, key, "", "key"));
+        try testing.expectEqual(@as(?u16, 4401), c.closeCode());
+        try testing.expect(std.mem.startsWith(u8, c.lastError(), "Unhandled: AUTH_TOKEN_INVALID"));
+    }
 }

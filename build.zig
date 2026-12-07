@@ -52,6 +52,62 @@ pub fn build(b: *Build) void {
     const write_js = b.addUpdateSourceFiles();
     write_js.addCopyFileToSource(test_contract_js, "js/test-contract.js");
     test_step.dependOn(&write_js.step);
+
+    // The site reader on a site freenet-pack itself built (tools/site_fixture_test.zig):
+    // a fixed key and release, the test contract embedded as a delegate and as a
+    // contract (freenet-pack only hashes their bytes).
+    const fixture_in = b.addWriteFiles();
+    const fixture_pack = b.addRunArtifact(pack);
+    fixture_pack.addArg("--web-contract");
+    fixture_pack.addArtifactArg2(webcontainer, .{});
+    fixture_pack.addArg("--client");
+    fixture_pack.addFileArg(b.path("js/freenet.js"));
+    fixture_pack.addArg("--key");
+    fixture_pack.addFileArg(fixture_in.add("site-test.key", "0707070707070707070707070707070707070707070707070707070707070707\n"));
+    fixture_pack.addArgs(&.{ "--version", "1780000000" });
+    fixture_pack.addArg("--file");
+    fixture_pack.addFileArg2(fixture_in.add("index.html", "<script src=\"freenet.js\"></script>\n"), .{ .prefix = "index.html=" });
+    fixture_pack.addArg("--file");
+    fixture_pack.addFileArg2(fixture_in.add("extra.js", "const extra = [];\n"), .{ .prefix = "js/extra.js=" });
+    fixture_pack.addArg("--delegate");
+    fixture_pack.addArtifactArg2(test_contract, .{ .prefix = "lines-delegate=" });
+    fixture_pack.addArg("--embed-contract");
+    fixture_pack.addArtifactArg2(test_contract, .{ .prefix = "lines=" });
+    fixture_pack.addArg("--out-dir");
+    const fixture_site = fixture_pack.addOutputDirectoryArg2("site", .{});
+    const fixture = b.addWriteFiles();
+    _ = fixture.addCopyFile(fixture_site.path(b, "state.bin"), "state.bin");
+    _ = fixture.addCopyFile(fixture_site.path(b, "params.bin"), "params.bin");
+    _ = fixture.addCopyFile(fixture_site.path(b, "web_container.wasm"), "web_container.wasm");
+    _ = fixture.addCopyFile(test_contract.getEmittedBin(), "lines.wasm");
+    const fixture_zig = fixture.add("fixture.zig",
+        \\pub const state = @embedFile("state.bin");
+        \\pub const params = @embedFile("params.bin");
+        \\pub const web_container = @embedFile("web_container.wasm");
+        \\pub const lines = @embedFile("lines.wasm");
+        \\
+    );
+    const fixture_test = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("tools/site_fixture_test.zig"),
+        .target = target,
+        .imports = &.{
+            .{ .name = "freenet", .module = mod },
+            .{ .name = "fixture", .module = b.createModule(.{ .root_source_file = fixture_zig }) },
+        },
+    }) });
+    test_step.dependOn(&b.addRunArtifact(fixture_test).step);
+
+    // The library's tests compiled (not run) for the other systems a native program runs on:
+    // the client's sockets, timeouts and shutdown, the grants' files. No VM: their kernels
+    // are tested by the people who run them.
+    const cross_step = b.step("test-cross", "Compile the library's tests for Windows and Linux (not run)");
+    for ([_][]const u8{ "x86_64-windows", "aarch64-windows", "x86_64-linux-musl", "aarch64-linux-musl" }) |triple| {
+        const t = b.addTest(.{ .root_module = b.createModule(.{
+            .root_source_file = b.path("src/freenet.zig"),
+            .target = b.resolveTargetQuery(std.Target.Query.parse(.{ .arch_os_abi = triple }) catch unreachable),
+        }) });
+        cross_step.dependOn(&t.step);
+    }
 }
 
 fn tool(b: *Build, mod: *Build.Module, name: []const u8, path: []const u8, target: Build.ResolvedTarget) *Build.Step.Compile {
