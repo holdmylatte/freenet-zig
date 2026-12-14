@@ -8,6 +8,7 @@
 //!                [--delegate <name>=<delegate.wasm>]...
 //!                [--embed-contract <name>=<contract.wasm>]...
 //!   freenet-pack --web-contract <web_container.wasm> --key <key file> [--derive <label>] --app-id-out <file>
+//!   freenet-pack --key <key file> [--derive <label>] --public-key-out <file>
 //!   freenet-pack --web-contract <web_container.wasm> --key <key file> [--version <n>]
 //!                --archive <web.tar.xz> --out-dir <dir>
 //!
@@ -46,6 +47,11 @@
 //! that file. The id doesn't depend on the site, so a build can know it before
 //! the page exists (`addAppId`), for instance to link to the app from elsewhere.
 //!
+//! With `--public-key-out`, it only writes the public key (base58) to that
+//! file (`addPublicKey`): a program that reads the app's state through a node
+//! can check its signature itself (`webapp.verifyState`) instead of trusting
+//! the node to have checked it. With `--app-id-out` too, it writes both.
+//!
 //! With `--archive`, it signs an archive the build made itself (a stored .xz
 //! around a tar, as `webapp.xzStore(webapp.tar(...))` writes it) as it is: no
 //! `freenet.js`, no `?v=` references, so the archive's bytes, and a hash of
@@ -74,6 +80,7 @@ pub fn main(init: std.process.Init) !void {
     var client_path: ?[]const u8 = null;
     var out_dir: ?[]const u8 = null;
     var app_id_out: ?[]const u8 = null;
+    var public_key_out: ?[]const u8 = null;
     var archive_path: ?[]const u8 = null;
     var derive_label: ?[]const u8 = null;
     var files: std.ArrayList(Named) = .empty;
@@ -96,6 +103,8 @@ pub fn main(init: std.process.Init) !void {
             key_path = value;
         } else if (std.mem.eql(u8, arg, "--app-id-out")) {
             app_id_out = value;
+        } else if (std.mem.eql(u8, arg, "--public-key-out")) {
+            public_key_out = value;
         } else if (std.mem.eql(u8, arg, "--derive")) {
             if (value.len == 0) return usage("--derive needs a label", .{});
             derive_label = value;
@@ -112,7 +121,9 @@ pub fn main(init: std.process.Init) !void {
             try contracts.append(arena, try splitNamed(value));
         } else return usage("unknown option {s}", .{arg});
     }
-    if (app_id_out != null) {
+    if (public_key_out != null and app_id_out == null) {
+        if (key_path == null) return usage("--public-key-out needs --key", .{});
+    } else if (app_id_out != null) {
         if (contract_path == null or key_path == null) return usage("--app-id-out needs --web-contract and --key", .{});
     } else if (archive_path != null) {
         if (contract_path == null or out_dir == null or key_path == null) return usage("--archive needs --web-contract, --key and --out-dir", .{});
@@ -135,6 +146,11 @@ pub fn main(init: std.process.Init) !void {
     const read_pair = try readKey(io, arena, init.environ_map, key_path.?);
     const key_pair = if (derive_label) |label| try derivedKey(read_pair, label) else read_pair;
     const public_key = key_pair.public_key.toBytes();
+    if (public_key_out) |path| {
+        var key_b58: [64]u8 = undefined;
+        try cwd.writeFile(io, .{ .sub_path = path, .data = freenet.types.encodeBase58(&key_b58, &public_key) });
+        if (app_id_out == null) return;
+    }
     const contract_wasm = try read(io, arena, contract_path.?);
     const app_id = freenet.types.contractInstanceId(contract_wasm, &public_key);
     if (app_id_out) |path| {
@@ -383,6 +399,7 @@ fn usage(comptime fmt: []const u8, args: anytype) error{InvalidArgs} {
         \\                    --file index.html=<path> [--file <name>=<path>]...
         \\                    [--delegate <name>=<wasm>]... [--embed-contract <name>=<wasm>]...
         \\       freenet-pack --web-contract <wasm> --key <key file> --app-id-out <file>
+        \\       freenet-pack --key <key file> --public-key-out <file>
         \\       freenet-pack --web-contract <wasm> --key <key file> [--version <n>] --archive <web.tar.xz> --out-dir <dir>
         \\
     , .{});

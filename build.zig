@@ -278,6 +278,19 @@ pub fn addDerivedAppId(b: *Build, dep: *Build.Dependency, signing_key: []const u
     return appId(b, dep, signing_key, label);
 }
 
+/// The public key (base58, in a text file) of `signing_key`, or of the key
+/// derived from it for `label`: what the web container checks a release's
+/// signature with. A program that reads the app's state through a node can
+/// check it itself with it (`webapp.verifyState`), not trusting the node.
+pub fn addPublicKey(b: *Build, dep: *Build.Dependency, signing_key: []const u8, label: ?[]const u8) Build.LazyPath {
+    const run = b.addRunArtifact(dep.artifact("freenet-pack"));
+    run.addArgs(&.{ "--key", signing_key });
+    if (label) |l| run.addArgs(&.{ "--derive", l });
+    run.has_side_effects = true; // the key is read from outside the build
+    run.addArg("--public-key-out");
+    return run.addOutputFileArg2("public_key.txt", .{});
+}
+
 fn appId(b: *Build, dep: *Build.Dependency, signing_key: []const u8, label: ?[]const u8) Build.LazyPath {
     const run = b.addRunArtifact(dep.artifact("freenet-pack"));
     run.addArg("--web-contract");

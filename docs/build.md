@@ -53,6 +53,19 @@ page is built (it depends only on the key and the web container). Use it to put
 a link back to the app (`/v1/contract/web/<id>/`) into content the app creates.
 Needs the key, like `addWebApp`.
 
+### addPublicKey
+
+```zig
+const key = freenet.addPublicKey(b, dep, "myapp-tools", null); // LazyPath: a text file with the base58 public key
+```
+
+The public key of a signing key (or of the key derived from it for a label, as
+`key_label`): what the web container checks each release's signature with. A
+program that reads the app's state through a node, an updater say, can embed it
+and check the signature itself (`freenet.webapp.verifyState`) instead of
+trusting the node, which matters when the node is on another machine. Needs the
+key, like `addAppId`.
+
 ### addDerivedAppId
 
 ```zig
@@ -111,12 +124,15 @@ freenet-pack --web-contract <web_container.wasm> --client <freenet.js> --out-dir
              [--delegate <name>=<delegate.wasm>]...
              [--embed-contract <name>=<contract.wasm>]...
 freenet-pack --web-contract <web_container.wasm> --key <key name> --app-id-out <file>
+freenet-pack --key <key name> --public-key-out <file>
 freenet-pack --web-contract <web_container.wasm> --key <key name> [--version <n>]
              --archive <web.tar.xz> --out-dir <dir>
 ```
 
-The second form only writes the app's id (base58) to `<file>` (`addAppId`).
-The third signs `<web.tar.xz>` as it is (`addSignedArchive`) and writes
+The second form only writes the app's id (base58) to `<file>` (`addAppId`); the
+third only the public key (base58, `addPublicKey`). Both options together write
+both.
+The last signs `<web.tar.xz>` as it is (`addSignedArchive`) and writes
 `web_container.wasm`, `state.bin`, `params.bin` and `site.txt`; it fails if the
 file isn't an .xz or the state would be over 50 MiB.
 
