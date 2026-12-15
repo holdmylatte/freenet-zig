@@ -7,7 +7,8 @@
 //! * Entry points return a pointer to a small result struct that points at a
 //!   bincode-encoded payload.
 //! * Nothing is ever freed: the host discards the whole instance after each
-//!   call, so `allocator` simply never frees.
+//!   call, so `allocator` simply never frees. Natively (tests), `freenet.testing`
+//!   runs each call on an arena of its own (`callAllocator`) and frees it after.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -18,6 +19,18 @@ pub const is_wasm = builtin.cpu.arch.isWasm();
 /// is Wasm linear memory, reclaimed when the node drops the instance. Native
 /// builds (tests) use a general purpose allocator and also never free.
 pub const allocator: std.mem.Allocator = if (is_wasm) std.heap.wasm_allocator else std.heap.smp_allocator;
+
+/// Native builds only: the arena of the call `freenet.testing` is running (its inputs, the
+/// module's own allocations and its result), freed when the call returns, as a node drops a
+/// Wasm instance. Null outside a call. Per thread.
+pub threadlocal var native_call: if (is_wasm) void else ?std.mem.Allocator = if (is_wasm) {} else null;
+
+/// What an entry point allocates with: `allocator` in Wasm; natively the running call's
+/// arena (`native_call`) when there is one.
+pub inline fn callAllocator() std.mem.Allocator {
+    if (is_wasm) return allocator;
+    return native_call orelse allocator;
+}
 
 /// Mirrors `freenet_stdlib::memory::buf::BufferBuilder` (32 bytes, align 8).
 pub const BufferBuilder = extern struct {
@@ -73,11 +86,11 @@ fn oom() noreturn {
 
 /// Implementation of the `__frnt__initiate_buffer` export.
 pub fn initiateBuffer(capacity: u32) callconv(.c) i64 {
-    const data = allocator.alloc(u8, @max(capacity, 1)) catch oom();
-    const counters = allocator.alloc(u32, 2) catch oom();
+    const data = callAllocator().alloc(u8, @max(capacity, 1)) catch oom();
+    const counters = callAllocator().alloc(u32, 2) catch oom();
     counters[0] = 0;
     counters[1] = 0;
-    const builder = allocator.create(BufferBuilder) catch oom();
+    const builder = callAllocator().create(BufferBuilder) catch oom();
     builder.* = .{
         .start = ptrToI64(data.ptr),
         .capacity = capacity,
@@ -96,13 +109,13 @@ pub fn input(ptr: i64) []const u8 {
 }
 
 pub fn contractResult(kind: ResultKind, payload: []const u8) i64 {
-    const res = allocator.create(ContractResult) catch oom();
+    const res = callAllocator().create(ContractResult) catch oom();
     res.* = .{ .ptr = ptrToI64(payload.ptr), .kind = @backingInt(kind), .size = @intCast(payload.len) };
     return ptrToI64(res);
 }
 
 pub fn delegateResult(payload: []const u8) i64 {
-    const res = allocator.create(DelegateResult) catch oom();
+    const res = callAllocator().create(DelegateResult) catch oom();
     res.* = .{ .ptr = ptrToI64(payload.ptr), .size = @intCast(payload.len) };
     return ptrToI64(res);
 }

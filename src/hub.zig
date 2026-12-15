@@ -335,6 +335,8 @@ pub const Hub = struct {
     mutex: Io.Mutex = .init,
     cond: Io.Condition = .init,
     raw: std.ArrayList(Raw) = .empty,
+    /// `interrupt`: the next (or a waiting) `next` returns null at once. Under `mutex`.
+    interrupted: bool = false,
 
     events: std.ArrayList(Event) = .empty,
     events_head: usize = 0,
@@ -1080,6 +1082,24 @@ pub const Hub = struct {
         }
     }
 
+    /// From any thread: the app's `next`, waiting or the next one called, returns null at once
+    /// (another source of the app's work, such as a command on a socket, has something). Events
+    /// stay queued for the following `next`.
+    pub fn interrupt(h: *Hub) void {
+        h.mutex.lockUncancelable(h.io);
+        defer h.mutex.unlock(h.io);
+        h.interrupted = true;
+        h.cond.signal(h.io);
+    }
+
+    fn takeInterrupt(h: *Hub) bool {
+        h.mutex.lockUncancelable(h.io);
+        defer h.mutex.unlock(h.io);
+        const was = h.interrupted;
+        h.interrupted = false;
+        return was;
+    }
+
     fn push(h: *Hub, r: Raw) void {
         h.mutex.lockUncancelable(h.io);
         defer h.mutex.unlock(h.io);
@@ -1100,10 +1120,12 @@ pub const Hub = struct {
     // ---- the loop ----
 
     /// Runs the Hub until it has an event or `deadline` (monotonic ms, `now`) passes (null:
-    /// waits for an event). Free each event with `deinit(gpa)`.
+    /// waits for an event), or another thread calls `interrupt` (null). Free each event with
+    /// `deinit(gpa)`.
     pub fn next(h: *Hub, deadline: ?i64) ?Event {
         while (true) {
             h.service();
+            if (h.takeInterrupt()) return null;
             if (h.events_head < h.events.items.len) {
                 const e = h.events.items[h.events_head];
                 h.events_head += 1;
@@ -1125,7 +1147,7 @@ pub const Hub = struct {
         if (ms <= 0) return;
         h.mutex.lockUncancelable(h.io);
         defer h.mutex.unlock(h.io);
-        if (h.raw.items.len > 0) return;
+        if (h.raw.items.len > 0 or h.interrupted) return;
         h.cond.waitTimeout(h.io, &h.mutex, .{ .duration = .{ .raw = .fromMilliseconds(ms), .clock = .awake } }) catch {};
     }
 

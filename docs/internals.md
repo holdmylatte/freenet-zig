@@ -27,7 +27,7 @@ Sources of truth:
 | `src/tests.zig` | byte-exact wire-format tests |
 | `tools/` | `freenet-pack`, `freenet-check-wasm` |
 | `src/grants.zig` | app grants (freenet 0.2.167+): `Node.request`/`poll`/`wait` on `/v1/app-grants/request`, `saveToken`/`loadToken` (0600, written whole, refused when others can read it) |
-| `src/hub.zig` | the Hub (native, threads): connections by role (D one request in flight, any timeout closes it and the next D re-registers the delegates first; P probes, matched by contract; S1..Sk follows, ≤ `max_per_subscription_connection` each, up to 8 in flight matched by contract, a timed-out one an orphan whose late answer is dropped, only an error naming nothing closes an S); one reader thread a connection that only appends to a list (a mutex held to append), pings answered by the next write (`Client.beginSplit`), everything else in `next(deadline)` on the app's thread; reconnects at once, each second for 2 min, then doubling to 10 s; 75 s of silence closes; 4401/4403 stop every connection; stop = `shutdown`, join, `close` |
+| `src/hub.zig` | the Hub (native, threads): connections by role (D one request in flight, any timeout closes it and the next D re-registers the delegates first; P probes, matched by contract; S1..Sk follows, ≤ `max_per_subscription_connection` each, up to 8 in flight matched by contract, a timed-out one an orphan whose late answer is dropped, only an error naming nothing closes an S); one reader thread a connection that only appends to a list (a mutex held to append), pings answered by the next write (`Client.beginSplit`), everything else in `next(deadline)` on the app's thread (`interrupt` from another thread makes it return null); reconnects at once, each second for 2 min, then doubling to 10 s; 75 s of silence closes; 4401/4403 stop every connection; stop = `shutdown`, join, `close` |
 | `src/hub_test.zig` | FakeNode: a node on loopback threads speaking the WebSocket API with scripted delays, silence, caps, pushes, keyless errors and close codes |
 | `src/follow.zig` | `Follower`: a followed contract's copy (get, Subscribe with its summary, deltas merged natively by `Merger.of(Impl)`, whole states replace, a get on a failed merge or a related update, one re-Subscribe a burst) |
 | `js/freenet.js` | browser client |
@@ -61,7 +61,10 @@ delegate: { ptr: i64, size: u32, _pad: u32 }
 `ptr`/`size` point at a bincode payload.
 
 **Memory management.** Nothing is freed. The node drops the instance after each
-call, so `abi.allocator` (Wasm's page allocator) never frees.
+call, so `abi.allocator` (Wasm's page allocator) never frees. The entry points
+allocate through `abi.callAllocator()`, which is `abi.allocator` in Wasm; in
+native tests `freenet.testing` sets `abi.native_call` to an arena for the call
+and frees it after, copying the result out first.
 
 **Instance id.** The node calls `__frnt_set_id(id)` after instantiating. The
 `freenet_rand`, `freenet_log` and `freenet_time` imports take that id; the

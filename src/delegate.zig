@@ -298,7 +298,7 @@ pub fn Exports(comptime Impl: type) type {
 
         fn run(parameters: []const u8, origin: []const u8, inbound: []const u8) []const u8 {
             var d: Delegate = .{
-                .allocator = abi.allocator,
+                .allocator = abi.callAllocator(),
                 .parameters = parameters,
                 .origin = decodeOrigin(origin),
             };
@@ -355,7 +355,7 @@ pub fn decodeInbound(bytes: []const u8) bincode.Error!Inbound {
 /// contract request, then one `SubscribeContractRequest` per subscription
 /// (requests last: the node hands each to its executor once the call returns).
 fn encodeOk(replies: []const []const u8, prompts: []const UserInputRequest, requests: []const ContractRequest, subscriptions: []const types.ContractInstanceId) []const u8 {
-    var w: bincode.Writer = .init(abi.allocator);
+    var w: bincode.Writer = .init(abi.callAllocator());
     encodeOutbound(&w, replies, prompts, requests, subscriptions) catch @trap();
     return w.items();
 }
@@ -394,7 +394,7 @@ const ErrorKind = enum(u32) { deser = 0, other = 1 };
 
 /// `Err(DelegateError::Deser(message))` or `Err(DelegateError::Other(message))`
 fn encodeError(kind: ErrorKind, message: []const u8) []const u8 {
-    var w: bincode.Writer = .init(abi.allocator);
+    var w: bincode.Writer = .init(abi.callAllocator());
     w.tag(1) catch @trap(); // Err
     w.tag(@backingInt(kind)) catch @trap();
     w.bytes(message) catch @trap();

@@ -204,9 +204,23 @@ pub fn secretGet(gpa: std.mem.Allocator, key: []const u8) error{OutOfMemory}!?[]
 
 pub fn secretSet(key: []const u8, value: []const u8) bool {
     if (!abi.is_wasm) {
-        const k = native.gpa.dupe(u8, key) catch return false;
+        // An overwrite frees the old value and keeps the stored key, so a long native run
+        // (a simulated node) holds only what it stores now.
         const v = native.gpa.dupe(u8, value) catch return false;
-        native.secrets.put(native.gpa, k, v) catch return false;
+        const e = native.secrets.getOrPut(native.gpa, key) catch {
+            native.gpa.free(v);
+            return false;
+        };
+        if (e.found_existing) {
+            native.gpa.free(e.value_ptr.*);
+        } else {
+            e.key_ptr.* = native.gpa.dupe(u8, key) catch {
+                native.secrets.removeByPtr(e.key_ptr);
+                native.gpa.free(v);
+                return false;
+            };
+        }
+        e.value_ptr.* = v;
         return true;
     }
     return imports.__frnt__delegate__set_secret(p(key.ptr), len32(key), p(value.ptr), len32(value)) == 0;
@@ -218,7 +232,12 @@ pub fn secretHas(key: []const u8) bool {
 }
 
 pub fn secretRemove(key: []const u8) bool {
-    if (!abi.is_wasm) return native.secrets.remove(key);
+    if (!abi.is_wasm) {
+        const e = native.secrets.fetchRemove(key) orelse return false;
+        native.gpa.free(e.key);
+        native.gpa.free(e.value);
+        return true;
+    }
     return imports.__frnt__delegate__remove_secret(p(key.ptr), len32(key)) == 0;
 }
 
@@ -259,6 +278,9 @@ pub const native = struct {
     pub var log_fn: *const fn ([]const u8) void = &defaultLog;
     pub var clock_fn: *const fn () ?i64 = &defaultClock;
     pub var clock_ms: ?i64 = 1_735_689_600_000; // 2025-01-01T00:00:00Z: fixed, so tests repeat
+    /// Keys and values on `gpa`, owned by the map: `secretSet` frees an overwritten value and
+    /// `secretRemove` the removed key and value, so a slice read from it (`testing.secret`)
+    /// lasts until that key is set or removed again.
     pub var secrets: std.StringHashMapUnmanaged([]u8) = .empty;
     pub var context: std.ArrayList(u8) = .empty;
 
@@ -285,6 +307,27 @@ pub const native = struct {
         instance_id = 42;
     }
 };
+
+test "native secrets: an overwrite and a remove free what they replace" {
+    const saved_gpa = native.gpa;
+    const saved = native.secrets;
+    native.gpa = std.testing.allocator;
+    native.secrets = .empty;
+    defer {
+        native.secrets.deinit(std.testing.allocator);
+        native.secrets = saved;
+        native.gpa = saved_gpa;
+    }
+    try std.testing.expect(secretSet("a", "one"));
+    try std.testing.expect(secretSet("a", "two, longer"));
+    try std.testing.expect(secretSet("b", "x"));
+    try std.testing.expectEqualStrings("two, longer", native.secrets.get("a").?);
+    try std.testing.expect(secretRemove("a"));
+    try std.testing.expect(!secretRemove("a"));
+    try std.testing.expect(!secretHas("a"));
+    try std.testing.expect(secretRemove("b"));
+    try std.testing.expectEqual(@as(u32, 0), native.secrets.count());
+}
 
 test "intRange stays in range and hits both ends" {
     native.reset();

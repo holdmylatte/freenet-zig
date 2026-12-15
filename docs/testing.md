@@ -11,6 +11,8 @@ Host functions go to an in-memory fake node:
 - `freenet.log`: discarded unless you capture it
 - secrets: an in-memory map
 - context: an in-memory buffer
+- memory: each call on an arena of its own, freed when it returns (as the node
+  drops the instance); what it returned is copied out and stays
 
 Your code is the same code that runs on Freenet; only the host behind it changes.
 

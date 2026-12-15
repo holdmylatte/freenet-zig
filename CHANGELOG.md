@@ -4,6 +4,18 @@ What changed, and what breaks. Newest first.
 
 ## Unreleased
 
+- **hub: `interrupt`**: another thread (a command on a socket, say) wakes the
+  app's `next`, waiting or the next one called, which returns null at once;
+  queued events stay for the following `next`.
+- **testing: each native call on an arena of its own**: `freenet.testing` runs
+  every delegate and contract call (its inputs, the module's allocations, its
+  result) on an arena it frees when the call returns, as a node drops the Wasm
+  instance (`abi.native_call`, `abi.callAllocator`; Wasm unchanged); the result
+  is copied out first. A test of many calls held every call's working memory
+  before (one app's simulated node: 3.6 GB, now 0.3 GB).
+- **testing: native secrets freed**: in native builds an overwritten secret's
+  old value, and a removed secret's key and value, are freed. A slice
+  `testing.secret` returns lasts until that key is set or removed again.
 - **hub: a long-running native program's connections to its node**.
   `hub.Hub` keeps connections by role: **D** (`registerDelegate`,
   `send`, the app's `get`/`put`/`update`; one in flight in order; any

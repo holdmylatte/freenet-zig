@@ -55,7 +55,8 @@ pub fn clearInstanceId() void {
     host.setInstanceId(-1);
 }
 
-/// Read a secret from the fake node's store.
+/// Read a secret from the fake node's store: the store's own bytes, valid until that key is set
+/// or removed again.
 pub fn secret(key: []const u8) ?[]const u8 {
     return host.native.secrets.get(key);
 }
@@ -306,8 +307,29 @@ const encodeUpdates = contract.native.encodeUpdates;
 // ---- raw access (for wire-format tests) --------------------------------------
 
 /// Call entry points with pre-encoded input bytes and get the raw result
-/// bytes back, exactly as the node would see them.
+/// bytes back, exactly as the node would see them. Each call runs on an arena
+/// of its own (`abi.native_call`: its inputs, the module's allocations), freed
+/// when it returns, as a node drops the instance; the result is copied out
+/// first. So a test of many calls holds only what the calls returned.
 pub const raw = struct {
+    const Call = struct {
+        arena: std.heap.ArenaAllocator,
+        outer: ?std.mem.Allocator,
+
+        fn begin(c: *Call) void {
+            c.* = .{ .arena = .init(gpa), .outer = abi.native_call };
+            abi.native_call = c.arena.allocator();
+        }
+
+        /// The result, copied out of the call's arena, which is freed.
+        fn end(c: *Call, result: []const u8) []const u8 {
+            const out = gpa.dupe(u8, result) catch @panic("out of memory");
+            abi.native_call = c.outer;
+            c.arena.deinit();
+            return out;
+        }
+    };
+
     fn fill(bytes: []const u8) i64 {
         const ptr = abi.initiateBuffer(@intCast(bytes.len));
         const b = abi.i64ToPtr(*abi.BufferBuilder, ptr);
@@ -318,15 +340,24 @@ pub const raw = struct {
     }
 
     pub fn callDelegate(comptime Impl: type, parameters: []const u8, origin: []const u8, inbound: []const u8) []const u8 {
+        var call: Call = undefined;
+        call.begin();
         const res = delegate.Exports(Impl).process(fill(parameters), fill(origin), fill(inbound));
         const r = abi.i64ToPtr(*const abi.DelegateResult, res);
-        return abi.i64ToPtr([*]const u8, r.ptr)[0..r.size];
+        return call.end(abi.i64ToPtr([*]const u8, r.ptr)[0..r.size]);
     }
 
     /// `third` is related contracts (validate), updates (update) or summary
     /// (delta); null for summarize.
     pub fn callContract(comptime Impl: type, kind: abi.ResultKind, parameters: []const u8, state: []const u8, third: ?[]const u8) ![]const u8 {
         const E = contract.Exports(Impl);
+        var call: Call = undefined;
+        call.begin();
+        var ended = false;
+        defer if (!ended) {
+            abi.native_call = call.outer;
+            call.arena.deinit();
+        };
         const p = fill(parameters);
         const s = fill(state);
         const res = switch (kind) {
@@ -337,6 +368,7 @@ pub const raw = struct {
         };
         const r = abi.i64ToPtr(*const abi.ContractResult, res);
         if (r.kind != @backingInt(kind)) return error.WrongResultKind;
-        return abi.i64ToPtr([*]const u8, r.ptr)[0..r.size];
+        ended = true;
+        return call.end(abi.i64ToPtr([*]const u8, r.ptr)[0..r.size]);
     }
 };

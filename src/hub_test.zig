@@ -1015,6 +1015,46 @@ test "deadlines equal to arrivals: no event is lost" {
     try testing.expectEqual(@as(usize, 200), answered);
 }
 
+test "interrupt from another thread: a waiting next returns null at once; events stay queued" {
+    const n = try FakeNode.start(testing.allocator, testing.io);
+    defer n.stop();
+    const h = try Hub.init(testing.allocator, testing.io, options(n));
+    defer h.deinit();
+    // the connections' events first, so the waits below have nothing else to return
+    const settle = h.now() + 500;
+    while (h.next(settle)) |e| e.deinit(testing.allocator);
+    // one before the wait: the next `next` returns at once
+    h.interrupt();
+    const t0 = h.now();
+    try testing.expect(h.next(t0 + 10_000) == null);
+    try testing.expect(h.now() - t0 < 1_000);
+    // one during the wait, from another thread
+    const Waker = struct {
+        fn run(hb: *Hub, io: Io) void {
+            io.sleep(.fromMilliseconds(100), .awake) catch {};
+            hb.interrupt();
+        }
+    };
+    var w = try testing.io.concurrent(Waker.run, .{ h, testing.io });
+    const t1 = h.now();
+    const woke = h.next(t1 + 10_000);
+    w.await(testing.io);
+    if (woke) |e| e.deinit(testing.allocator);
+    try testing.expect(woke == null);
+    try testing.expect(h.now() - t1 < 5_000);
+    // the interrupt is taken once: events after it come as before
+    _ = try h.registerDelegate(delegate_wasm, delegate_params);
+    const end = h.now() + 10_000;
+    var registered = false;
+    while (!registered and h.now() < end) {
+        if (h.next(end)) |e| {
+            if (e == .answer and e.answer.result == .registered) registered = true;
+            e.deinit(testing.allocator);
+        }
+    }
+    try testing.expect(registered);
+}
+
 test "causeOf: the delegate's words inside the node's wrapping (a recorded 0.2.173 frame)" {
     // Err(OperationError { cause }) as freenet 0.2.173 sent it for a delegate's failure
     const frame = [_]u8{ 1, 0, 0, 0, 9, 0, 0, 0 } ++ [_]u8{ 76, 0, 0, 0, 0, 0, 0, 0 } ++ "execution error, cause the request names a record this delegate doesn't hold".*;

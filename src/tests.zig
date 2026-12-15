@@ -45,12 +45,27 @@ const Echo = struct {
                 }
                 if (std.mem.eql(u8, app.payload, "ctx")) return d.setContext("c1");
                 if (std.mem.eql(u8, app.payload, "origin")) return d.replyFmt("{s}", .{@tagName(d.origin)});
+                if (std.mem.eql(u8, app.payload, "big")) {
+                    // a call's working memory, never freed (a node drops the instance)
+                    const big = try d.allocator.alloc(u8, 4 << 20);
+                    @memset(big, 7);
+                    return d.replyFmt("{d} {}", .{ big[big.len - 1], freenet.abi.native_call != null });
+                }
                 try d.reply(app.payload);
             },
             .user_response, .contract_state, .unsupported => {},
         }
     }
 };
+
+test "delegate: natively each call runs on an arena of its own, freed after; its result outlives it" {
+    // 64 calls of 4 MiB each: freed one by one, the replies kept
+    var outs: [64][]const u8 = undefined;
+    for (&outs) |*o| o.* = t.raw.callDelegate(Echo, "", &web_origin, &appMsg("big"));
+    try testing.expect(freenet.abi.native_call == null);
+    const expected = le32(0) ++ le64(1) ++ le32(0) ++ vec("7 true") ++ vec("") ++ [_]u8{1};
+    for (outs) |o| try testing.expectEqualSlices(u8, &expected, o);
+}
 
 test "delegate: reply bytes" {
     const out = t.raw.callDelegate(Echo, "", &web_origin, &appMsg("hi"));

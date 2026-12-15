@@ -156,9 +156,9 @@ pub fn Exports(comptime Impl: type) type {
     return struct {
         pub fn validate_state(parameters: i64, state: i64, related: i64) callconv(.c) i64 {
             var c = newContract(parameters);
-            var w: bincode.Writer = .init(abi.allocator);
+            var w: bincode.Writer = .init(abi.callAllocator());
             const done: anyerror!void = blk: {
-                const rel = RelatedContracts.decode(abi.allocator, abi.input(related)) catch |e| break :blk e;
+                const rel = RelatedContracts.decode(abi.callAllocator(), abi.input(related)) catch |e| break :blk e;
                 const res = Impl.validateState(&c, abi.input(state), rel) catch |e| break :blk e;
                 encodeValidate(&w, res) catch @trap();
                 break :blk {};
@@ -169,7 +169,7 @@ pub fn Exports(comptime Impl: type) type {
 
         pub fn update_state(parameters: i64, state: i64, data: i64) callconv(.c) i64 {
             var c = newContract(parameters);
-            var w: bincode.Writer = .init(abi.allocator);
+            var w: bincode.Writer = .init(abi.callAllocator());
             const done: anyerror!void = blk: {
                 var updates = Updates.init(abi.input(data)) catch |e| break :blk e;
                 const res = Impl.updateState(&c, abi.input(state), &updates) catch |e| break :blk e;
@@ -182,7 +182,7 @@ pub fn Exports(comptime Impl: type) type {
 
         pub fn summarize_state(parameters: i64, state: i64) callconv(.c) i64 {
             var c = newContract(parameters);
-            var w: bincode.Writer = .init(abi.allocator);
+            var w: bincode.Writer = .init(abi.callAllocator());
             if (Impl.summarizeState(&c, abi.input(state))) |summary| {
                 okBytes(&w, summary);
             } else |err| encodeError(&w, &c, err, false);
@@ -191,7 +191,7 @@ pub fn Exports(comptime Impl: type) type {
 
         pub fn get_state_delta(parameters: i64, state: i64, summary: i64) callconv(.c) i64 {
             var c = newContract(parameters);
-            var w: bincode.Writer = .init(abi.allocator);
+            var w: bincode.Writer = .init(abi.callAllocator());
             if (Impl.getStateDelta(&c, abi.input(state), abi.input(summary))) |delta| {
                 okBytes(&w, delta);
             } else |err| encodeError(&w, &c, err, false);
@@ -201,7 +201,7 @@ pub fn Exports(comptime Impl: type) type {
 }
 
 fn newContract(parameters: i64) Contract {
-    return .{ .allocator = abi.allocator, .parameters = abi.input(parameters) };
+    return .{ .allocator = abi.callAllocator(), .parameters = abi.input(parameters) };
 }
 
 fn okBytes(w: *bincode.Writer, data: []const u8) void {
